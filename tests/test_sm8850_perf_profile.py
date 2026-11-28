@@ -35,13 +35,15 @@ class PerfProfile(unittest.TestCase):
                                ("--framework-session", ["run", "ACK", "SESSION", "RISK", "180"])):
             for thermal in ([], ["I_ACCEPT_SOFT_GUARD_OFF_180S"]):
                 for perf in ([], ["perf-frame-task"]):
-                    for cpu in ([], ["cpu-prime-first"]):
+                    for cpu in ([], ["cpu-prime-first"], ["cpu-default"], ["cpu-legacy"]):
                         args = [mode, *original, *thermal]
                         p = subprocess.run(["sh", "-c", body, "test", *args, *perf, *cpu],
                                            check=True, capture_output=True, text=True)
-                        self.assertEqual(["prime-first" if cpu else "default",
+                        self.assertEqual(["legacy" if cpu == ["cpu-legacy"] else "default",
                                           "frame-task" if perf else "off", *args], p.stdout.splitlines())
-        self.assertIn('prime-first) set -- "$@" --set sm8850-prime-first=1', SOURCE)
+        self.assertIn('set -- "$@" --set sm8850-prime-first=1', SOURCE)
+        self.assertIn('legacy) set -- "$@" --set sm8850-prime-first=0', SOURCE)
+        self.assertIn('SM8850_CPU_PROFILE_ABI=2', SOURCE)
         self.assertLess(SOURCE.index("grep -Fq 'SM8850_CPU_PROFILE=PRIME_FIRST_ACTIVE'"),
                         SOURCE.index('APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP'))
 

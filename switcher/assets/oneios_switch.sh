@@ -1690,8 +1690,12 @@ case "$MODE" in
             cpu_profile=$(cat /data/control/framework.cpu-profile 2>/dev/null) ||
                 die_inner "missing full-session CPU profile"
             case "$cpu_profile" in
-                default) ;;
-                prime-first) set -- "$@" --set sm8850-prime-first=1 ;;
+                default)
+                    # Startup-only receipt predates profile ABI v2 and cannot start CPU0.
+                    if [ "$(cat /data/control/framework.stock-profile 2>/dev/null)" != startup-v1 ]; then
+                        set -- "$@" --set sm8850-prime-first=1
+                    fi ;;
+                legacy) set -- "$@" --set sm8850-prime-first=0 ;;
                 *) die_inner "invalid full-session CPU profile" ;;
             esac
             echo "ONEIOS_CPU_PROFILE_REQUESTED=$cpu_profile"
@@ -2110,6 +2114,15 @@ if [ "$FRAMEWORK" = 1 ]; then
                 --framework-check:5)
                     [ "$3:$4:$5" = 180:stock-ui-v1:perf-frame ] ||
                         framework_block "only explicit stock boot 180s + perf-frame admitted" ;;
+                --framework-check:6)
+                    [ "$3:$4:$5" = 180:stock-ui-v1:perf-frame ] &&
+                        { [ "$6" = cpu-legacy ] || [ "$6" = cpu-prime-first ] || [ "$6" = cpu-default ]; } ||
+                        framework_block "invalid stock boot CPU profile" ;;
+                --framework-session:9)
+                    [ "$6:$7:$8" = 180:stock-ui-v1:perf-frame ] &&
+                        [ "$5" = I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK ] &&
+                        { [ "$9" = cpu-legacy ] || [ "$9" = cpu-prime-first ] || [ "$9" = cpu-default ]; } ||
+                        framework_block "invalid stock boot CPU profile or acknowledgement" ;;
                 --framework-session:8)
                     [ "$6:$7:$8" = 180:stock-ui-v1:perf-frame ] &&
                         [ "$5" = I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK ] ||
@@ -2188,8 +2201,9 @@ if [ "$FRAMEWORK" = 1 ]; then
             --framework-session:8) cpu_arg=$8 ;;
             --framework-session:9) cpu_arg=$9 ;;
         esac
-        if [ "$cpu_arg" = cpu-prime-first ]; then
-            FW_CPU_PROFILE=prime-first
+        if [ "$cpu_arg" = cpu-prime-first ] || [ "$cpu_arg" = cpu-default ] || [ "$cpu_arg" = cpu-legacy ]; then
+            FW_CPU_PROFILE=default
+            [ "$cpu_arg" != cpu-legacy ] || FW_CPU_PROFILE=legacy
             case "$MODE:$#" in
                 --framework-check:4) set -- "$1" "$2" "$3" ;;
                 --framework-check:5) set -- "$1" "$2" "$3" "$4" ;;
@@ -2373,7 +2387,7 @@ if [ -z "$SELF_NS" ] || [ "$SELF_NS" != "$INIT_NS" ]; then
         # them in canonical order before re-entering init's namespace.
         if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ]; then
             [ "$FW_PERF_PROFILE" = off ] || set -- "$@" "perf-$FW_PERF_PROFILE"
-            [ "$FW_CPU_PROFILE" = default ] || set -- "$@" cpu-prime-first
+            [ "$FW_CPU_PROFILE" = default ] || set -- "$@" cpu-legacy
             [ "$FW_OWN_PRESENCE" = 0 ] || set -- "$@" own-presence-1
             [ "$FW_INTERACTION_PROFILE" = off ] || set -- "$@" interaction-swipe-60s
         fi
@@ -2563,9 +2577,13 @@ if [ "$FRAMEWORK" = 1 ]; then
                 framework_block "staged xnuhost lacks bounded interaction profile; build and stage runtime before rearm"
         fi
         echo "SM8850_INTERACTION_PROFILE=$FW_INTERACTION_PROFILE"
-        if [ "$FW_CPU_PROFILE" = prime-first ]; then
-            grep -Fq 'SM8850_CPU_PROFILE=PRIME_FIRST_ACTIVE' "$X" 2>/dev/null ||
-                framework_block "staged xnuhost lacks opt-in Prime-first placement"
+        if [ "$FW_STARTUP_ONLY" = 0 ]; then
+            grep -Fq 'SM8850_CPU_PROFILE_ABI=2' "$X" 2>/dev/null ||
+                framework_block "staged xnuhost lacks CPU profile ABI v2 (default=Prime-first; legacy=old layout)"
+            if [ "$FW_CPU_PROFILE" = default ]; then
+                grep -Fq 'SM8850_CPU_PROFILE=PRIME_FIRST_ACTIVE' "$X" 2>/dev/null ||
+                    framework_block "staged xnuhost lacks default Prime-first placement"
+            fi
         fi
         case "$FW_PERF_PROFILE" in frame|frame-task)
             grep -Fq 'frame-trace' "$X" 2>/dev/null ||
