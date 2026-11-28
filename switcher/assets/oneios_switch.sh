@@ -614,11 +614,30 @@ framework_pid_alive() {
 # init's mount namespace. Exact boot, watchdog generation, PID birth and
 # heartbeat age are verified independently of xnuhost. 80 C means throttle,
 # not return; 90 C is a last-resort emergency guard fault.
-# Stock mode uses its own root process and fresh sample heartbeat.
-# The source integration is deliberately NOT physical qualification.
-# No environment variable, marker or risk token can enable it yet.
+# The actual 2026-11-29 startup-only session reached authenticated
+# board READY at initial demand 10%, retained stock DVFS, and returned
+# at the fixed deadline. Pin the exact six staged artifacts. This is
+# admission to a separate 180s experimental guest boot, NOT a qualified
+# high-temperature workload, hardware watchdog or 600s performance run.
 framework_stock_startup_qualified() {
-    return 1
+    local actual name want
+    for entry in \
+        edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41:xnuhost \
+        aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d:oneios-stock-session \
+        b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c:oneios-display \
+        44cc35c41dfeeea389301cd01f54bbdc8813a1515565650af9887ea3f3e98ced:oneios-display.dex \
+        62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6:liboneios-display.so \
+        527a81c056f304e0e0b462cf008c3ab791f10acd5b8a7ada9b67df7b1c56208f:thermalctl
+    do
+        want=${entry%%:*}
+        name=${entry#*:}
+        root_only "$STAGE/runtime/bin/$name" || return 1
+        actual=$(sha256sum "$STAGE/runtime/bin/$name") || return 1
+        [ "${actual%% *}" = "$want" ] || return 1
+    done
+    root_only "$STAGE/thermal.guard.manifest" &&
+        [ "$(awk 'NR==1 {print $2}' "$STAGE/thermal.guard.manifest")" = "$(boot_id)" ] || return 1
+    return 0
 }
 framework_stock_mode() {
     [ "$FRAMEWORK" = 1 ] &&
@@ -2084,13 +2103,24 @@ if [ "$FRAMEWORK" = 1 ]; then
             FW_STOCK_BUDGET=10
             echo "SM8850_STARTUP_QUALIFICATION_ONLY=YES; INITIAL_CPU_DEMAND_PCT=10; CPU0=FORBIDDEN"
         else
-            for stock_arg in "$@"; do
-                [ "$stock_arg" != stock-ui-v1 ] || FW_STOCK=1
-            done
-            [ "$FW_STOCK" = 1 ] ||
-                framework_block "SM8850_THERMAL_POLICY=BLOCKED_LEGACY_RETIRED; use the separately qualified stock profile when available"
+            # Fixed, separately acknowledged first real boot. No inherited
+            # duration, CPU budget, perf combination or legacy-risk bypass.
+            # perf-frame is a fixed trace choice for this boot experiment.
+            case "$MODE:$#" in
+                --framework-check:5)
+                    [ "$3:$4:$5" = 180:stock-ui-v1:perf-frame ] ||
+                        framework_block "only explicit stock boot 180s + perf-frame admitted" ;;
+                --framework-session:8)
+                    [ "$6:$7:$8" = 180:stock-ui-v1:perf-frame ] &&
+                        [ "$5" = I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK ] ||
+                        framework_block "separate stock boot 180s acknowledgement required" ;;
+                *) framework_block "SM8850_THERMAL_POLICY=BLOCKED_LEGACY_RETIRED; only explicit stock boot 180s admitted" ;;
+            esac
             framework_stock_startup_qualified ||
-                framework_block "SM8850_STOCK_UI_V1=BLOCKED_STARTUP_UNQUALIFIED"
+                framework_block "SM8850_STOCK_UI_V1=BLOCKED_QUALIFIED_ARTIFACT_OR_BOOT_MANIFEST_MISMATCH"
+            FW_STOCK=1
+            FW_STOCK_BUDGET=10
+            echo "SM8850_STOCK_BOOT_TRIAL=180S; INITIAL_CPU_DEMAND_PCT=10; STARTUP_RECEIPT=5642ff20a07b4c66980a5c49fe6f6b85; CPU0=CONTROLLER_AUTHORIZED_ONLY"
         fi
         case "$FW_STOCK_BUDGET" in ''|*[!0-9]*) framework_block "missing qualified initial CPU demand budget" ;; esac
         [ "$FW_STOCK_BUDGET" -ge 10 ] && [ "$FW_STOCK_BUDGET" -le 100 ] ||
@@ -2287,8 +2317,8 @@ if [ "$FRAMEWORK" = 1 ]; then
                 [ "$5" = I_ACCEPT_SM8850_STARTUP_ONLY_180S_LEGACY_REBOOT_RISK ] ||
                     framework_block "startup-only reboot risk acknowledgement required"
             else
-                [ "$5" = I_ACCEPT_LEGACY_WATCHDOG_FULL_600S_RISK ] ||
-                    framework_block "600-second legacy-watchdog guest requires separate explicit risk acknowledgement"
+                [ "$5" = I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK ] ||
+                    framework_block "first stock guest boot requires separate explicit risk acknowledgement"
             fi
         fi
         FW_LAUNCH=$4
@@ -2906,7 +2936,7 @@ if [ "$FRAMEWORK_REBOOT" = 1 ]; then
         if [ "$FW_STARTUP_ONLY" = 1 ]; then
             echo "STARTUP ONLY: 180s independent reboot deadline; CPU0 forbidden; 10% initial demand; stock owner prearmed."
         elif [ "$FW_STOCK" = 1 ]; then
-            echo "FULL iOS UI profile: independent ${FW_DURATION}s deadline; stock owner prearmed."
+            echo "FIRST STOCK iOS BOOT TRIAL: independent ${FW_DURATION}s reboot deadline; 10% initial demand; controller-authorized CPU0; stock owner prearmed."
         elif [ "$FW_SOFT_THERMAL_OFF" = 1 ]; then
             echo "FULL iOS guest, 8 vCPUs, GPU 3D and touch: ${FW_DURATION}s reboot deadline; NO software thermal guard, CPU cap best effort only."
         else
