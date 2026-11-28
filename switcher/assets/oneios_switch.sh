@@ -59,6 +59,7 @@ STAGE="$T/data/local/tmp/oneios"
 FRAMEWORK_STAGE=/data/adb/oneios-m3q-framework
 FRAMEWORK=0
 FW_STOCK=0
+FW_STARTUP_ONLY=0
 case "$0:$1" in
     "$FRAMEWORK_STAGE/oneios_switch.sh":*|*":--framework-audit"|*":--framework-audit-reboot")
         FRAMEWORK=1
@@ -621,8 +622,14 @@ framework_stock_startup_qualified() {
 }
 framework_stock_mode() {
     [ "$FRAMEWORK" = 1 ] &&
-        [ "$(cat "$CTL/framework.mode" 2>/dev/null)" = run ] &&
-        [ "$(cat "$CTL/framework.stock-profile" 2>/dev/null)" = ui-v1 ]
+        [ "$(cat "$CTL/framework.mode" 2>/dev/null)" = run ] || return 1
+    case "$(cat "$CTL/framework.stock-profile" 2>/dev/null)" in
+        ui-v1) return 0 ;;
+        startup-v1)
+            [ "$(cat "$CTL/framework.duration" 2>/dev/null)" = 180 ] &&
+                [ "$(cat "$CTL/framework.stock-budget" 2>/dev/null)" = 10 ] ;;
+        *) return 1 ;;
+    esac
 }
 framework_stock_healthy() {
     framework_stock_mode || return 1
@@ -2053,13 +2060,30 @@ if [ "$FRAMEWORK" = 1 ]; then
     if [ "$FW_MODE" = run ]; then
         # Only the new explicit UI profile can ever be considered. Its
         # startup qualification is intentionally not established here.
-        for stock_arg in "$@"; do
-            [ "$stock_arg" != stock-ui-v1 ] || FW_STOCK=1
-        done
-        [ "$FW_STOCK" = 1 ] ||
-            framework_block "SM8850_THERMAL_POLICY=BLOCKED_LEGACY_RETIRED; use the separately qualified stock profile when available"
-        framework_stock_startup_qualified ||
-            framework_block "SM8850_STOCK_UI_V1=BLOCKED_STARTUP_UNQUALIFIED"
+        # Separate, fixed-duration qualification only: never authorizes
+        # CPU0 or a full guest run. No optional profile or budget overrides.
+        case "$MODE:$#" in
+            --framework-check:4)
+                if [ "$3:$4" = 180:stock-startup-v1 ]; then FW_STARTUP_ONLY=1; fi ;;
+            --framework-session:7)
+                if [ "$6:$7" = 180:stock-startup-v1 ] &&
+                   [ "$5" = I_ACCEPT_SM8850_STARTUP_ONLY_180S_LEGACY_REBOOT_RISK ]; then
+                    FW_STARTUP_ONLY=1
+                fi ;;
+        esac
+        if [ "$FW_STARTUP_ONLY" = 1 ]; then
+            FW_STOCK=1
+            FW_STOCK_BUDGET=10
+            echo "SM8850_STARTUP_QUALIFICATION_ONLY=YES; INITIAL_CPU_DEMAND_PCT=10; CPU0=FORBIDDEN"
+        else
+            for stock_arg in "$@"; do
+                [ "$stock_arg" != stock-ui-v1 ] || FW_STOCK=1
+            done
+            [ "$FW_STOCK" = 1 ] ||
+                framework_block "SM8850_THERMAL_POLICY=BLOCKED_LEGACY_RETIRED; use the separately qualified stock profile when available"
+            framework_stock_startup_qualified ||
+                framework_block "SM8850_STOCK_UI_V1=BLOCKED_STARTUP_UNQUALIFIED"
+        fi
         case "$FW_STOCK_BUDGET" in ''|*[!0-9]*) framework_block "missing qualified initial CPU demand budget" ;; esac
         [ "$FW_STOCK_BUDGET" -ge 10 ] && [ "$FW_STOCK_BUDGET" -le 100 ] ||
             framework_block "invalid qualified initial CPU demand budget"
@@ -2194,16 +2218,19 @@ if [ "$FRAMEWORK" = 1 ]; then
         if [ "$MODE" = --framework-check ]; then
             FW_PROFILE_ARG=${4:-}
             [ "$#" -lt 4 ] || [ "$FW_PROFILE_ARG" = I_ACCEPT_SOFT_GUARD_OFF_180S ] ||
-                { [ "$FW_STOCK" = 1 ] && [ "$FW_PROFILE_ARG" = stock-ui-v1 ]; } ||
+                { [ "$FW_STOCK" = 1 ] && { [ "$FW_PROFILE_ARG" = stock-ui-v1 ] ||
+                    { [ "$FW_STARTUP_ONLY" = 1 ] && [ "$FW_PROFILE_ARG" = stock-startup-v1 ]; }; }; } ||
                 framework_block "invalid explicit preflight thermal profile"
         else
             FW_PROFILE_ARG=${7:-}
             [ "$#" -lt 7 ] || [ "$FW_PROFILE_ARG" = I_ACCEPT_SOFT_GUARD_OFF_180S ] ||
-                { [ "$FW_STOCK" = 1 ] && [ "$FW_PROFILE_ARG" = stock-ui-v1 ]; } ||
+                { [ "$FW_STOCK" = 1 ] && { [ "$FW_PROFILE_ARG" = stock-ui-v1 ] ||
+                    { [ "$FW_STARTUP_ONLY" = 1 ] && [ "$FW_PROFILE_ARG" = stock-startup-v1 ]; }; }; } ||
                 framework_block "invalid explicit live thermal profile"
         fi
         if [ "$FW_STOCK" = 1 ]; then
-            [ "$FW_PROFILE_ARG" = stock-ui-v1 ] && [ -z "${ONEIOS_SM8850_EXPERIMENT_NO_SOFT_THERMAL:-}" ] &&
+            { [ "$FW_PROFILE_ARG" = stock-ui-v1 ] ||
+                { [ "$FW_STARTUP_ONLY" = 1 ] && [ "$FW_PROFILE_ARG" = stock-startup-v1 ]; }; } && [ -z "${ONEIOS_SM8850_EXPERIMENT_NO_SOFT_THERMAL:-}" ] &&
                 [ "$FW_INTERACTION_PROFILE" = off ] && [ "$FW_OWN_PRESENCE" = 0 ] ||
                 framework_block "stock UI profile cannot combine legacy thermal, input-script or own-presence modes"
         elif [ "$FW_PROFILE_ARG" = I_ACCEPT_SOFT_GUARD_OFF_180S ]; then
@@ -2248,8 +2275,13 @@ if [ "$FRAMEWORK" = 1 ]; then
     if [ "$MODE" = --framework-session ]; then
         [ "$3" = I_ACCEPT_SM8850_FRAMEWORK_TAKEOVER ] || framework_block "explicit SM8850 framework takeover acknowledgement required"
         if [ "$FW_MODE" = run ]; then
-            [ "$5" = I_ACCEPT_LEGACY_WATCHDOG_FULL_600S_RISK ] ||
-                framework_block "600-second legacy-watchdog guest requires separate explicit risk acknowledgement"
+            if [ "$FW_STARTUP_ONLY" = 1 ]; then
+                [ "$5" = I_ACCEPT_SM8850_STARTUP_ONLY_180S_LEGACY_REBOOT_RISK ] ||
+                    framework_block "startup-only reboot risk acknowledgement required"
+            else
+                [ "$5" = I_ACCEPT_LEGACY_WATCHDOG_FULL_600S_RISK ] ||
+                    framework_block "600-second legacy-watchdog guest requires separate explicit risk acknowledgement"
+            fi
         fi
         FW_LAUNCH=$4
         case "$FW_LAUNCH" in ''|*[!a-f0-9]*) framework_block "invalid experiment log identifier" ;; esac
@@ -2446,6 +2478,13 @@ if [ "$FRAMEWORK" = 1 ]; then
                 grep -q 'SM8850_STOCK_OWNER_ABI=1' || framework_block "stock owner ABI mismatch"
             grep -Fq 'STOCK_GUEST_START=AUTHORIZED_BY_CONTROLLER' "$X" ||
                 framework_block "stock-ready XNUHost runtime missing"
+            if [ "$FW_STARTUP_ONLY" = 1 ]; then
+                "$STAGE/runtime/bin/oneios-stock-session" --build-info |
+                    grep -q 'STOCK_STARTUP_QUALIFICATION_ONLY=1' ||
+                    framework_block "startup-only owner not staged"
+                grep -Fq 'STOCK_STARTUP_QUALIFICATION_ONLY=CPU0_FORBIDDEN' "$X" ||
+                    framework_block "startup-only CPU0 guard not staged"
+            fi
         elif [ "$FW_SOFT_THERMAL_OFF" = 1 ]; then
             # Exact 180s experimental mode only: no root thermal guard and
             # no root CPU cap worker; kernel/vendor thermal policy is unchanged.
@@ -2606,7 +2645,9 @@ if [ "$FRAMEWORK" = 1 ]; then
         printf '%s\n' "$FW_INTERACTION_PROFILE" > "$CTL/framework.interaction-profile" ||
             framework_setup_failed "could not record interaction profile"
         if [ "$FW_STOCK" = 1 ]; then
-            printf 'ui-v1\n' > "$CTL/framework.stock-profile" &&
+            stock_profile=ui-v1
+            [ "$FW_STARTUP_ONLY" = 0 ] || stock_profile=startup-v1
+            printf '%s\n' "$stock_profile" > "$CTL/framework.stock-profile" &&
                 printf '%s\n' "$FW_STOCK_BUDGET" > "$CTL/framework.stock-budget" ||
                 framework_setup_failed "could not record qualified stock profile"
             echo "STOCK_UI_PROFILE=ui-v1 CAMERA=OFF INPUT_SCRIPT=OFF AUTOMATIC_SCREENSHOTS=OFF"
@@ -2854,7 +2895,9 @@ if [ "$FRAMEWORK_REBOOT" = 1 ]; then
     echo "SM8850 USB safety: DO NOT press Volume Up + Volume Down during the experimental session."
     echo "Samsung may enter Download Mode if the phone restarts while both volume keys are held with USB connected."
     if [ "$FW_MODE" = run ]; then
-        if [ "$FW_STOCK" = 1 ]; then
+        if [ "$FW_STARTUP_ONLY" = 1 ]; then
+            echo "STARTUP ONLY: 180s independent reboot deadline; CPU0 forbidden; 10% initial demand; stock owner prearmed."
+        elif [ "$FW_STOCK" = 1 ]; then
             echo "FULL iOS UI profile: independent ${FW_DURATION}s deadline; stock owner prearmed."
         elif [ "$FW_SOFT_THERMAL_OFF" = 1 ]; then
             echo "FULL iOS guest, 8 vCPUs, GPU 3D and touch: ${FW_DURATION}s reboot deadline; NO software thermal guard, CPU cap best effort only."
