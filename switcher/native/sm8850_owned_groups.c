@@ -509,13 +509,21 @@ static int launch_members(struct oneios_guest_launch *l, bool exact)
     unsigned nc, nf, roots = 0;
     if (group_pids(l->groups->cpu,cpu,&nc) || group_pids(l->groups->freezer,freezer,&nf)) return -1;
     if (nc != nf || memcmp(cpu, freezer, nc * sizeof *cpu)) {
+        fprintf(stderr,"STOCK_TREE_SNAPSHOT=LEAF_SETS_CHANGED cpu=%u freezer=%u\n",nc,nf);
         errno = EAGAIN; return -1;
     }
     for (unsigned i = 0; i < ONEIOS_GUEST_ROOTS; i++) {
         const struct oneios_guest_child *p = &l->root[i];
         if (!p->pid) continue;
-        if (launch_live(p)) return -1;
-        if (!bsearch(&p->pid,cpu,nc,sizeof *cpu,pid_order)) return refuse();
+        if (launch_live(p)) {
+            int saved=errno;
+            fprintf(stderr,"STOCK_TREE_ROOT=NOT_LIVE role=%u pid=%ld errno=%d\n",i,(long)p->pid,saved);
+            errno=saved;return -1;
+        }
+        if (!bsearch(&p->pid,cpu,nc,sizeof *cpu,pid_order)) {
+            fprintf(stderr,"STOCK_TREE_ROOT=MISSING_MEMBERSHIP role=%u pid=%ld\n",i,(long)p->pid);
+            return refuse();
+        }
         roots++;
     }
     if (exact && nc != roots) return refuse();
@@ -605,6 +613,7 @@ static _Noreturn void launch_child(int gate,const char *path,char *const argv[],
     if (got!=1 || c!='G') _exit(125);
     close(gate);
     execve(path,argv,envp);
+    dprintf(STDERR_FILENO,"STOCK_LAUNCH_EXEC_FAILED path=%s errno=%d\n",path,errno);
     _exit(126);
 }
 static int wait_child_ready(const struct oneios_guest_child *p)
@@ -738,6 +747,10 @@ static int scan_rows(struct proc_row *rows,unsigned *count)
             if(errno==ENOENT||errno==ESRCH)continue;
             rc=-1;break;
         }
+        // procfs may return EOF if the process exits between open/read.
+        // No complete snapshot was obtained. Do not classify this as an
+        // invalid permanent process record or silently accept membership.
+        if(!*buf){errno=EAGAIN;rc=-1;break;}
         char *tail=strrchr(buf,')');
         char state;long parent;
         if(!tail||sscanf(tail+1," %c %ld",&state,&parent)!=2||parent<0||parent>INT_MAX){
@@ -790,9 +803,17 @@ int oneios_guest_launch_check_tree(struct oneios_guest_launch *l,
     struct proc_row *rows=calloc(TREE_MAX_PROCS,sizeof *rows);
     if(!rows)return -1;
     int rc=scan_rows(rows,&n);
+    if(rc){
+        int saved=errno;
+        fprintf(stderr,"STOCK_TREE_SNAPSHOT=PROC_SCAN_FAILED errno=%d\n",saved);
+        errno=saved;
+    }
     if(!rc&&(group_pids(l->groups->freezer,after,&na)||group_pids(l->groups->cpu,cpu,&nn)))rc=-1;
     if(!rc&&(nb!=na||na!=nn||memcmp(before,after,nb*sizeof *before)||
-       memcmp(after,cpu,na*sizeof *after))){errno=EAGAIN;rc=-1;}
+       memcmp(after,cpu,na*sizeof *after))){
+        fprintf(stderr,"STOCK_TREE_SNAPSHOT=MEMBERS_CHANGED before=%u after=%u cpu=%u\n",nb,na,nn);
+        errno=EAGAIN;rc=-1;
+    }
     if(!rc){
         unsigned seen=0;
         for(unsigned i=0;i<n;i++){
@@ -800,18 +821,32 @@ int oneios_guest_launch_check_tree(struct oneios_guest_launch *l,
             if(r->pid==l->owner_pid)continue;
             bool in=bsearch(&r->pid,before,nb,sizeof *before,pid_order)!=NULL;
             if(r->state=='Z'||r->state=='X'){
-                if(in){errno=EAGAIN;rc=-1;break;}
+                if(in){
+                    fprintf(stderr,"STOCK_TREE_SNAPSHOT=EXITING_MEMBER pid=%ld\n",(long)r->pid);
+                    errno=EAGAIN;rc=-1;break;
+                }
                 continue;
             }
             int role=tree_role(rows,n,r->pid,l,control,nc);
             if(role<0){
-                if(in||r->parent==l->owner_pid){errno=EAGAIN;rc=-1;break;}
+                if(in||r->parent==l->owner_pid){
+                    fprintf(stderr,"STOCK_TREE_SNAPSHOT=UNRESOLVED_ANCESTRY pid=%ld parent=%ld in_leaf=%d\n",
+                        (long)r->pid,(long)r->parent,(int)in);
+                    errno=EAGAIN;rc=-1;break;
+                }
                 continue;
             }
-            if((role==1)!=in){errno=EAGAIN;rc=-1;break;}
+            if((role==1)!=in){
+                fprintf(stderr,"STOCK_TREE_SNAPSHOT=ANCESTRY_MEMBERSHIP_MISMATCH pid=%ld role=%d in_leaf=%d\n",
+                    (long)r->pid,role,(int)in);
+                errno=EAGAIN;rc=-1;break;
+            }
             if(in)seen++;
         }
-        if(!rc&&seen!=nb){errno=EAGAIN;rc=-1;}
+        if(!rc&&seen!=nb){
+            fprintf(stderr,"STOCK_TREE_SNAPSHOT=MEMBER_COUNT_CHANGED seen=%u expected=%u\n",seen,nb);
+            errno=EAGAIN;rc=-1;
+        }
     }
     int saved=errno;free(rows);
     if(rc){errno=saved;return rc;}

@@ -1447,12 +1447,16 @@ case "$MODE" in
         exec "$SO" --prearm "$(boot_id)" "$2" "$3" "$4" "$5"
         ;;
     --stock-display)
-        [ -z "$T" ] && [ "$(id -u)" = 0 ] && framework_stock_admitted || exit 3
-        read -r sx sd extra < "$CTL/stock.roots" || exit 3
+        [ -z "$T" ] && [ "$(id -u)" = 0 ] || exit 3
+        echo "STOCK_DISPLAY_BOOTSTRAP=ENTER pid=$$" >&2
+        framework_stock_admitted || { echo "STOCK_DISPLAY_BOOTSTRAP=ADMISSION_REFUSED" >&2; exit 3; }
+        read -r sx sd extra < "$CTL/stock.roots" || { echo "STOCK_DISPLAY_BOOTSTRAP=ROOT_RECORD_REFUSED" >&2; exit 3; }
         [ "$sd" = "$$" ] && [ -z "$extra" ] &&
-            [ "$(readlink /proc/$$/ns/mnt)" = "$(readlink /proc/1/ns/mnt)" ] || exit 3
+            [ "$(readlink /proc/$$/ns/mnt)" = "$(readlink /proc/1/ns/mnt)" ] ||
+            { echo "STOCK_DISPLAY_BOOTSTRAP=ROOT_IDENTITY_REFUSED pid=$$ expected=$sd" >&2; exit 3; }
         DH="$STAGE/runtime/bin/oneios-display"
-        root_only "$DH" && [ -x "$DH" ] || exit 3
+        root_only "$DH" && [ -x "$DH" ] || { echo "STOCK_DISPLAY_BOOTSTRAP=EXECUTABLE_REFUSED" >&2; exit 3; }
+        echo "STOCK_DISPLAY_BOOTSTRAP=EXEC pid=$$" >&2
         echo 0 2>/dev/null > "/proc/$$/oom_score_adj"
         # Startup may be held by the owner. Do not turn a valid thermal
         # hold before socket creation into the old 30s helper failure.
@@ -1462,13 +1466,17 @@ case "$MODE" in
     --inner|--stock-inner)
         STOCK_INNER=0
         if [ "$MODE" = --stock-inner ]; then
-            [ -z "$T" ] && [ "$(id -u)" = 0 ] && framework_stock_admitted || exit 3
-            read -r sx sd extra < "$CTL/stock.roots" || exit 3
+            [ -z "$T" ] && [ "$(id -u)" = 0 ] || exit 3
+            echo "STOCK_INNER_BOOTSTRAP=ENTER pid=$$" >&2
+            framework_stock_admitted || { echo "STOCK_INNER_BOOTSTRAP=ADMISSION_REFUSED" >&2; exit 3; }
+            read -r sx sd extra < "$CTL/stock.roots" || { echo "STOCK_INNER_BOOTSTRAP=ROOT_RECORD_REFUSED" >&2; exit 3; }
             [ "$sx" = "$$" ] && [ -z "$extra" ] &&
                 [ "$ONEIOS_STOCK_TOKEN" = "$(cat "$CTL/framework.launch")" ] &&
                 [ "$ONEIOS_STOCK_GENERATION" = "$(watchdog_generation)" ] &&
-                [ "$ONEIOS_CAMERA" = 0 ] || exit 3
+                [ "$ONEIOS_CAMERA" = 0 ] ||
+                { echo "STOCK_INNER_BOOTSTRAP=ROOT_CONTRACT_REFUSED pid=$$ expected=$sx" >&2; exit 3; }
             STOCK_INNER=1
+            echo "STOCK_INNER_BOOTSTRAP=ADMITTED pid=$$" >&2
             exec >>"$SESSION/xnuhost.log" 2>&1
         fi
         # Inside the new mount namespace (unshare -m), still root. The stage
