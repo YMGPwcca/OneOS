@@ -127,7 +127,7 @@ framework_edge_power_dump() {
     printf '%s\n' "$DUMP"
 }
 DUMP=$2
-framework_edge_panel_on
+framework_edge_panel_supported
 '''
         with tempfile.TemporaryDirectory() as tmp:
             panel = Path(tmp) / "sys/class/backlight/panel0-backlight"
@@ -137,18 +137,25 @@ framework_edge_panel_on
                 ("314","0","  mWakefulness=Awake\n  Display Power: state=ON",0),
                 ("0","0","mWakefulness=Awake",0),
                 (None,"0","mWakefulness=Awake",0),
-                ("314","4","mWakefulness=Awake",1),
-                ("0","4","mWakefulness=Awake",1),
+                ("314","4","mWakefulness=Awake",0),
+                ("0","4","mWakefulness=Awake",0),
                 ("314","NA","mWakefulness=Awake",1),
                 ("314",None,"mWakefulness=Awake",1),
-                ("314","0","mWakefulness=Asleep",1),
-                ("314","0","mWakefulness=Dozing",1),
-                ("314","0","mWakefulness=Awake\nDisplay Power: state=OFF",1),
-                ("0","0","mWakefulness=Awake\nDisplay Power: state=DOZE",1),
+                ("314","0","mWakefulness=Asleep",0),
+                ("314","0","mWakefulness=Dozing",0),
+                ("314","0","mWakefulness=Awake\nDisplay Power: state=OFF",0),
+                ("0","0","mWakefulness=Awake\nDisplay Power: state=DOZE",0),
                 ("0","0","mWakefulness=Awake\nDisplay Power: state=OFF\nDisplay Power: state=ON",0),
-                ("0","0","mWakefulness=Awake\nmWakefulness=Asleep",1),
-                ("314","0","",1),
-                ("314","0","fail",1),
+                ("0","0","mWakefulness=Awake\nmWakefulness=Asleep",0),
+                ("314","0","",0),
+                ("314","0","fail",0),
+                ("0","4","mWakefulness=Dozing\nDisplay Power: state=DOZE",0),
+                ("0","4","fail",0),
+                ("0","1","mWakefulness=Awake",1),
+                ("0","2","mWakefulness=Dozing",1),
+                ("0","3","mWakefulness=Awake",1),
+                ("0","5","mWakefulness=Awake",1),
+                ("0","","mWakefulness=Awake",1),
             )
             for actual,power,dump,expected in cases:
                 for name,value in (("actual_brightness",actual),("max_brightness","12750"),("brightness","314"),("bl_power",power)):
@@ -163,6 +170,7 @@ framework_edge_panel_on
         self.assertLess(SOURCE.index("EDGE_PANEL_PREFLIGHT=PASS"),claim)
         self.assertLess(SOURCE.index("EDGE_PANEL_STOP_GATE=PASS"),claim)
         self.assertIn('$SH "$SELF_RETURN" switch-panel-off',SOURCE)
+        self.assertIn("if ! framework_edge_panel_supported || ! framework_stock_panel_dex; then",SOURCE)
         self.assertNotIn('> "$panel/',block("FRAMEWORK_EDGE_PANEL_GATE"))
 
     def test_stock_panel_handoff_is_pinned_and_owner_released(self):

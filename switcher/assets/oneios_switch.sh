@@ -784,32 +784,27 @@ framework_recovery_ready() {
 }
 
 # BEGIN FRAMEWORK_EDGE_PANEL_GATE
-# SM-S948B reports actual_brightness=0 even while the operator sees a lit
-# One UI screen. Neither brightness value is a reliable admission signal.
-# Check Android's current global wakefulness and panel power while the
-# Framework is still alive. This is not a physical scanout/present proof.
-# Never write panel power, inject input or change thermal/clock settings.
+# The exact Edge display dex owns the post-stop compositor power handoff.
+# Pre-stop Awake/Dozing and brightness are only diagnostic: Android may
+# change wakefulness while the owner and recovery are prearmed.
+# Admit only panel states handled by that pinned helper (0 or 4).
+# No raw sysfs writes, input injection, thermal or recovery changes.
 framework_edge_power_dump() { timeout 3 dumpsys power; }
-framework_edge_panel_on() (
+framework_edge_panel_supported() (
     panel="$T/sys/class/backlight/panel0-backlight"
     power=$(cat "$panel/bl_power" 2>/dev/null) || return 1
     actual=$(cat "$panel/actual_brightness" 2>/dev/null) || actual=NA
     requested=$(cat "$panel/brightness" 2>/dev/null) || requested=NA
     maximum=$(cat "$panel/max_brightness" 2>/dev/null) || maximum=NA
-    [ "$power" = 0 ] || {
-        printf 'EDGE_PANEL_POWER_REFUSED bl_power=%s\n' "$power"
-        return 1
-    }
-    dump=$(framework_edge_power_dump 2>/dev/null) || return 1
+    case "$power" in
+        0|4) ;;
+        *) printf 'EDGE_PANEL_POWER_REFUSED bl_power=%s\n' "$power"; return 1 ;;
+    esac
+    dump=$(framework_edge_power_dump 2>/dev/null) || dump=
     wake=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*mWakefulness=\([A-Za-z]*\)[[:space:]]*$/\1/p')
+    case "$wake" in Awake|Dozing|Asleep|Dreaming) ;; *) wake=UNAVAILABLE_OR_AMBIGUOUS ;; esac
     printf 'EDGE_PANEL_SAMPLE brightness=%s actual_brightness=%s max_brightness=%s bl_power=%s wakefulness=%s\n' "$requested" "$actual" "$maximum" "$power" "$wake"
-    [ "$wake" = Awake ] || return 1
-    # Some builds also report a Display Power summary. When available,
-    # require an ON display and refuse an exclusively OFF/DOZE summary.
-    states=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*Display Power: state=\([A-Z_]*\)[[:space:]]*$/\1/p')
-    if [ -n "$states" ]; then
-        printf '%s\n' "$states" | grep -qx ON || return 1
-    fi
+    echo "EDGE_PANEL_POWER=SUPPORTED_FOR_PINNED_HANDOFF"
 )
 # END FRAMEWORK_EDGE_PANEL_GATE
 
@@ -2777,8 +2772,8 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 [ "$APP" != 1 ] || [ "${ONEIOS_ACK_EXPERIMENTAL:-0}" = 1 ] || refuse "the experimental tick was not given"
 
 if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ] && [ "${FW_EDGE_SPILL:-default}" != default ]; then
-    framework_edge_panel_on ||
-        framework_block "Edge A/B requires lit panel; unlock One UI and keep the screen on"
+    framework_edge_panel_supported ||
+        framework_block "Edge A/B panel power state unsupported by pinned handoff"
     framework_stock_panel_dex ||
         framework_block "exact stock display power handoff dex not staged"
     echo "EDGE_PANEL_PREFLIGHT=PASS"
@@ -3203,12 +3198,12 @@ case "$FRAMEWORK:$shmem_mode" in
 esac
 return_asked && { release_stop_lock; end_for_return "One UI's framework was stopped"; }
 # Recheck under the existing stop lock before spending the fresh clone.
-# If the panel timed out during prearm, use the existing early-return
-# path: no stopped marker, no Data claim, no forced panel/clock changes.
+# The pinned post-stop helper accepts off/on; reject only unsupported
+# panel states and use the existing early-return path before Data claim.
 if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ] && [ "${FW_EDGE_SPILL:-default}" != default ]; then
-    if ! framework_edge_panel_on; then
+    if ! framework_edge_panel_supported || ! framework_stock_panel_dex; then
         release_stop_lock
-        echo "EDGE_PANEL_STOP_GATE=REFUSED; KEEP_ONEUI_SCREEN_ON"
+        echo "EDGE_PANEL_STOP_GATE=REFUSED; UNSUPPORTED_POWER_OR_DEX_PIN"
         $SH "$SELF_RETURN" switch-panel-off
         exit 4
     fi
