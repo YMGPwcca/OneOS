@@ -119,27 +119,45 @@ class PerfProfile(unittest.TestCase):
             self.assertEqual(71, subprocess.run(["sh","-c",body,"test",*args],capture_output=True).returncode)
 
     def test_edge_panel_gate_fails_closed_before_data_claim(self):
-        body = block("FRAMEWORK_EDGE_PANEL_GATE") + '\nT=$1\nframework_edge_panel_on'
+        body = block("FRAMEWORK_EDGE_PANEL_GATE") + '''
+T=$1
+framework_edge_power_dump() {
+    [ "$DUMP" != fail ] || return 1
+    printf '%s\n' "$DUMP"
+}
+DUMP=$2
+framework_edge_panel_on
+'''
         with tempfile.TemporaryDirectory() as tmp:
             panel = Path(tmp) / "sys/class/backlight/panel0-backlight"
             panel.mkdir(parents=True)
             cases = (
-                ("314","12750","0",0), ("1","12750","0",0),
-                ("0","12750","4",1), ("314","12750","4",1),
-                ("0","12750","0",1), ("12751","12750","0",1),
-                ("314","0","0",1), ("","12750","0",1),
-                ("3x","12750","0",1), ("314","12750","NA",1),
-                ("999999999","12750","0",1), ("314","12750",None,1),
+                ("0","0","  mWakefulness=Awake\n  Display Power: state=ON",0),
+                ("314","0","  mWakefulness=Awake\n  Display Power: state=ON",0),
+                ("0","0","mWakefulness=Awake",0),
+                (None,"0","mWakefulness=Awake",0),
+                ("314","4","mWakefulness=Awake",1),
+                ("0","4","mWakefulness=Awake",1),
+                ("314","NA","mWakefulness=Awake",1),
+                ("314",None,"mWakefulness=Awake",1),
+                ("314","0","mWakefulness=Asleep",1),
+                ("314","0","mWakefulness=Dozing",1),
+                ("314","0","mWakefulness=Awake\nDisplay Power: state=OFF",1),
+                ("0","0","mWakefulness=Awake\nDisplay Power: state=DOZE",1),
+                ("0","0","mWakefulness=Awake\nDisplay Power: state=OFF\nDisplay Power: state=ON",0),
+                ("0","0","mWakefulness=Awake\nmWakefulness=Asleep",1),
+                ("314","0","",1),
+                ("314","0","fail",1),
             )
-            for actual, maximum, power, expected in cases:
-                for name,value in (("actual_brightness",actual),("max_brightness",maximum),("bl_power",power)):
+            for actual,power,dump,expected in cases:
+                for name,value in (("actual_brightness",actual),("max_brightness","12750"),("brightness","314"),("bl_power",power)):
                     p = panel / name
                     if value is None:
                         p.unlink(missing_ok=True)
                     else:
                         p.write_text(value+"\n")
-                proc = subprocess.run(["sh","-c",body,"test",tmp],capture_output=True,text=True)
-                self.assertEqual(expected,proc.returncode,(actual,maximum,power,proc.stdout,proc.stderr))
+                proc = subprocess.run(["sh","-c",body,"test",tmp,dump],capture_output=True,text=True)
+                self.assertEqual(expected,proc.returncode,(actual,power,dump,proc.stdout,proc.stderr))
         claim=SOURCE.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP")
         self.assertLess(SOURCE.index("EDGE_PANEL_PREFLIGHT=PASS"),claim)
         self.assertLess(SOURCE.index("EDGE_PANEL_STOP_GATE=PASS"),claim)

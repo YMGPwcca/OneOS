@@ -772,20 +772,32 @@ framework_recovery_ready() {
 }
 
 # BEGIN FRAMEWORK_EDGE_PANEL_GATE
-# A suspend wakelock is not a display power request. Require the same
-# panel0 sysfs evidence used by the host observer; never write panel power,
-# send input, change display settings or bypass the stock thermal owner.
+# SM-S948B reports actual_brightness=0 even while the operator sees a lit
+# One UI screen. Neither brightness value is a reliable admission signal.
+# Check Android's current global wakefulness and panel power while the
+# Framework is still alive. This is not a physical scanout/present proof.
+# Never write panel power, inject input or change thermal/clock settings.
+framework_edge_power_dump() { timeout 3 dumpsys power; }
 framework_edge_panel_on() (
     panel="$T/sys/class/backlight/panel0-backlight"
-    actual=$(cat "$panel/actual_brightness" 2>/dev/null) || return 1
-    maximum=$(cat "$panel/max_brightness" 2>/dev/null) || return 1
     power=$(cat "$panel/bl_power" 2>/dev/null) || return 1
-    for value in "$actual" "$maximum" "$power"; do
-        case "$value" in ''|*[!0-9]*) return 1 ;; esac
-        [ "${#value}" -le 8 ] || return 1
-    done
-    printf 'EDGE_PANEL_SAMPLE actual_brightness=%s max_brightness=%s bl_power=%s\n' "$actual" "$maximum" "$power"
-    [ "$actual" -gt 0 ] && [ "$actual" -le "$maximum" ] && [ "$power" = 0 ]
+    actual=$(cat "$panel/actual_brightness" 2>/dev/null) || actual=NA
+    requested=$(cat "$panel/brightness" 2>/dev/null) || requested=NA
+    maximum=$(cat "$panel/max_brightness" 2>/dev/null) || maximum=NA
+    [ "$power" = 0 ] || {
+        printf 'EDGE_PANEL_POWER_REFUSED bl_power=%s\n' "$power"
+        return 1
+    }
+    dump=$(framework_edge_power_dump 2>/dev/null) || return 1
+    wake=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*mWakefulness=\([A-Za-z]*\)[[:space:]]*$/\1/p')
+    printf 'EDGE_PANEL_SAMPLE brightness=%s actual_brightness=%s max_brightness=%s bl_power=%s wakefulness=%s\n' "$requested" "$actual" "$maximum" "$power" "$wake"
+    [ "$wake" = Awake ] || return 1
+    # Some builds also report a Display Power summary. When available,
+    # require an ON display and refuse an exclusively OFF/DOZE summary.
+    states=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*Display Power: state=\([A-Z_]*\)[[:space:]]*$/\1/p')
+    if [ -n "$states" ]; then
+        printf '%s\n' "$states" | grep -qx ON || return 1
+    fi
 )
 # END FRAMEWORK_EDGE_PANEL_GATE
 
