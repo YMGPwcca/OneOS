@@ -801,6 +801,17 @@ framework_edge_panel_on() (
 )
 # END FRAMEWORK_EDGE_PANEL_GATE
 
+# BEGIN STOCK_PANEL_DEX_PIN
+framework_stock_panel_dex() (
+    pin=ONEIOS_STOCK_DISPLAY_DEX_SHA256_UNSET
+    case "$pin" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#pin}" = 64 ] || return 1
+    dex="$STAGE/runtime/bin/oneios-display.dex"
+    root_only "$dex" && [ -f "$dex" ] && [ ! -L "$dex" ] &&
+        [ "$(sha256sum "$dex" | cut -d' ' -f1)" = "$pin" ]
+)
+# END STOCK_PANEL_DEX_PIN
+
 stop_android_framework() {
     [ "$FRAMEWORK" = 0 ] || framework_recovery_ready || return 1
     if [ "$FRAMEWORK" = 1 ] && [ "${FW_SOFT_THERMAL_OFF:-0}" = 1 ]; then
@@ -1510,7 +1521,20 @@ case "$MODE" in
         # Startup may be held by the owner. Do not turn a valid thermal
         # hold before socket creation into the old 30s helper failure.
         # The independent session deadline still owns terminal return.
-        exec "$DH" --socket "$SESSION/display.sock" --wait 600 >>"$CTL/display.log" 2>&1
+        set -- --socket "$SESSION/display.sock" --wait 600
+        case "$(cat "$CTL/framework.edge-spill" 2>/dev/null)" in
+            0|1|2)
+                [ "$(cat "$CTL/framework.stock-profile")" = ui-v1 ] &&
+                    [ "$(cat "$CTL/framework.duration")" = 180 ] &&
+                    [ "$(cat "$CTL/framework.cpu-profile")" = default ] &&
+                    [ "$(cat "$CTL/framework.own-presence")" = 1 ] &&
+                    framework_stock_panel_dex ||
+                    { echo "STOCK_PANEL_HANDOFF=ADMISSION_REFUSED" >&2; exit 3; }
+                set -- "$@" --stock-panel-on ;;
+            default|'') ;;
+            *) exit 3 ;;
+        esac
+        exec "$DH" "$@" >>"$CTL/display.log" 2>&1
         ;;
     --inner|--stock-inner)
         STOCK_INNER=0
@@ -2743,6 +2767,8 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ] && [ "${FW_EDGE_SPILL:-default}" != default ]; then
     framework_edge_panel_on ||
         framework_block "Edge A/B requires lit panel; unlock One UI and keep the screen on"
+    framework_stock_panel_dex ||
+        framework_block "exact stock display power handoff dex not staged"
     echo "EDGE_PANEL_PREFLIGHT=PASS"
 fi
 

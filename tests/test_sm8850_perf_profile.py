@@ -164,6 +164,16 @@ framework_edge_panel_on
         self.assertIn('$SH "$SELF_RETURN" switch-panel-off',SOURCE)
         self.assertNotIn('> "$panel/',block("FRAMEWORK_EDGE_PANEL_GATE"))
 
+    def test_stock_panel_handoff_is_pinned_and_owner_released(self):
+        claim=SOURCE.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP")
+        self.assertLess(SOURCE.index("exact stock display power handoff dex not staged"),claim)
+        self.assertIn("ONEIOS_STOCK_DISPLAY_DEX_SHA256_UNSET",block("STOCK_PANEL_DEX_PIN"))
+        self.assertIn('sha256sum "$dex"',block("STOCK_PANEL_DEX_PIN"))
+        body=SOURCE.split("    --stock-display)",1)[1].split("    --inner|--stock-inner)",1)[0]
+        self.assertLess(body.index("framework_stock_admitted ||"),body.index('set -- "$@" --stock-panel-on'))
+        self.assertLess(body.index("framework_stock_panel_dex ||"),body.index('set -- "$@" --stock-panel-on'))
+        self.assertEqual(1,SOURCE.count('set -- "$@" --stock-panel-on'))
+
     def test_unknown_token_is_not_stripped(self):
         body = 'MODE=$1\nFW_PERF_PROFILE=off\n' + block("FRAMEWORK_PERF_PROFILE_ARGS")
         body += '\nprintf "%s\\n" "$FW_PERF_PROFILE" "$@"'
