@@ -64,6 +64,59 @@ class PerfProfile(unittest.TestCase):
                                check=True, capture_output=True, text=True)
             self.assertEqual(["1", "default", "frame", *args], p.stdout.splitlines())
 
+    def test_edge_spill_admission_and_namespace_reentry(self):
+        body = 'MODE=$1\nFW_MODE=$2\nFW_EDGE_SPILL=default\nframework_block() { exit 3; }\n'
+        body += block("FRAMEWORK_EDGE_SPILL_ARGS")
+        body += '\nprintf "%s\\n" "$FW_EDGE_SPILL" "$@"'
+        check = ["--framework-check", "run", "180", "stock-ui-v1", "perf-frame", "cpu-default", "own-presence-1"]
+        live = ["--framework-session", "run", "ACK", "SESSION",
+                "I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK", "180",
+                "stock-ui-v1", "perf-frame", "cpu-default", "own-presence-1"]
+        for args in (check, live):
+            for mode in ("0", "1", "2"):
+                p = subprocess.run(["sh", "-c", body, "test", *args, "edge-spill-" + mode],
+                                   check=True, capture_output=True, text=True)
+                self.assertEqual([mode, *args], p.stdout.splitlines())
+            p = subprocess.run(["sh", "-c", body, "test", *args], check=True,
+                               capture_output=True, text=True)
+            self.assertEqual(["default", *args], p.stdout.splitlines())
+            for bad in (args[:-1] + ["edge-spill-0"],
+                        [*args, "edge-spill-3"], [*args, "edge-spill-0", "edge-spill-1"],
+                        ["cpu-legacy" if a == "cpu-default" else a for a in args] + ["edge-spill-1"],
+                        ["600" if a == "180" else a for a in args] + ["edge-spill-2"],
+                        ["perf-off" if a == "perf-frame" else a for a in args] + ["edge-spill-0"],
+                        ["stock-startup-v1" if a == "stock-ui-v1" else a for a in args] + ["edge-spill-0"]):
+                p = subprocess.run(["sh", "-c", body, "test", *bad], capture_output=True, text=True)
+                self.assertEqual(3, p.returncode, bad)
+        bad = live.copy()
+        bad[4] = "BAD_RISK"
+        self.assertEqual(3, subprocess.run(["sh", "-c", body, "test", *bad, "edge-spill-0"]).returncode)
+        self.assertIn('set -- "$@" "edge-spill-$FW_EDGE_SPILL"', SOURCE)
+        claim = SOURCE.index('APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP')
+        for anchor in ('Edge A/B kernel marker missing', 'Edge A/B profile changed during admission',
+                       '> "$CTL/framework.edge-spill"'):
+            self.assertLess(SOURCE.index(anchor), claim)
+
+    def test_edge_spill_runtime_boot_arg(self):
+        body = block("FRAMEWORK_EDGE_RUNTIME_ARGS")
+        body = body.replace('edge_spill=$(cat /data/control/framework.edge-spill 2>/dev/null) ||', 'edge_spill=$1 ||')
+        body = body.replace('$(cat /data/control/framework.stock-profile 2>/dev/null)', '$5')
+        body = body.replace('$(cat /data/control/framework.duration 2>/dev/null)', '$6')
+        body = 'die_inner() { exit 71; }\nown_presence=$2\ncpu_profile=$3\nperf_profile=$4\nown_boot_arg=" oneios-own-presence=1 oneios-cpu-diag=1"\n' + body
+        body += '\nprintf "BOOT=%s\\n" "$own_boot_arg"'
+        for mode in ("default", "0", "1", "2"):
+            p = subprocess.run(["sh", "-c", body, "test", mode, "1", "default", "frame", "ui-v1", "180"],
+                               check=True, capture_output=True, text=True)
+            self.assertIn("BOOT= oneios-own-presence=1 oneios-cpu-diag=1" +
+                          ("" if mode == "default" else " oneios-edge-spill=" + mode), p.stdout.splitlines())
+        for args in (("3","1","default","frame","ui-v1","180"),
+                     ("0","0","default","frame","ui-v1","180"),
+                     ("0","1","legacy","frame","ui-v1","180"),
+                     ("0","1","default","off","ui-v1","180"),
+                     ("0","1","default","frame","startup-v1","180"),
+                     ("0","1","default","frame","ui-v1","600")):
+            self.assertEqual(71, subprocess.run(["sh","-c",body,"test",*args],capture_output=True).returncode)
+
     def test_unknown_token_is_not_stripped(self):
         body = 'MODE=$1\nFW_PERF_PROFILE=off\n' + block("FRAMEWORK_PERF_PROFILE_ARGS")
         body += '\nprintf "%s\\n" "$FW_PERF_PROFILE" "$@"'

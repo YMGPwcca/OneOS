@@ -1711,6 +1711,21 @@ case "$MODE" in
                 *) die_inner "invalid full-session own-presence profile" ;;
             esac
             echo "ONEIOS_OWN_PRESENCE_REQUESTED=$own_presence"
+            # BEGIN FRAMEWORK_EDGE_RUNTIME_ARGS
+            edge_spill=$(cat /data/control/framework.edge-spill 2>/dev/null) ||
+                die_inner "missing full-session Edge profile"
+            case "$edge_spill" in
+                default) ;;
+                0|1|2)
+                    [ "$own_presence:$cpu_profile:$perf_profile" = 1:default:frame ] &&
+                        [ "$(cat /data/control/framework.stock-profile 2>/dev/null)" = ui-v1 ] &&
+                        [ "$(cat /data/control/framework.duration 2>/dev/null)" = 180 ] ||
+                        die_inner "invalid Edge stock guest CPU profile"
+                    own_boot_arg="$own_boot_arg oneios-edge-spill=$edge_spill" ;;
+                *) die_inner "invalid full-session Edge profile" ;;
+            esac
+            echo "ONEIOS_EDGE_SPILL_REQUESTED=$edge_spill"
+            # END FRAMEWORK_EDGE_RUNTIME_ARGS
             interaction_profile=$(cat /data/control/framework.interaction-profile 2>/dev/null) ||
                 die_inner "missing full-session interaction profile"
             case "$interaction_profile" in
@@ -2086,6 +2101,31 @@ if [ "$FRAMEWORK" = 1 ]; then
     esac
     FW_MODE=$2
     [ "$FW_MODE" != reboot-smoke ] || FW_MODE=smoke
+    FW_EDGE_SPILL=default
+    # BEGIN FRAMEWORK_EDGE_SPILL_ARGS
+    # The only new suffix is an explicit Edge policy on the already-admitted
+    # Prime-first own-presence 180s stock experiment. Strip it BEFORE the
+    # existing exact admission, preserving every original risk check.
+    edge_arg=
+    for edge_arg in "$@"; do :; done
+    case "$edge_arg" in
+        edge-spill-0|edge-spill-1|edge-spill-2)
+            case "$MODE:$#:$FW_MODE" in
+                --framework-check:8:run)
+                    [ "$3:$4:$5:$6:$7" = 180:stock-ui-v1:perf-frame:cpu-default:own-presence-1 ] ||
+                        framework_block "Edge A/B requires exact stock guest CPU profile"
+                    set -- "$1" "$2" "$3" "$4" "$5" "$6" "$7" ;;
+                --framework-session:11:run)
+                    [ "$6:$7:$8:$9:${10}" = 180:stock-ui-v1:perf-frame:cpu-default:own-presence-1 ] &&
+                        [ "$5" = I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK ] ||
+                        framework_block "Edge A/B requires exact stock guest CPU profile and risk acknowledgement"
+                    set -- "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" ;;
+                *) framework_block "Edge A/B requires exact stock guest CPU profile" ;;
+            esac
+            FW_EDGE_SPILL=${edge_arg#edge-spill-} ;;
+        edge-spill-*) framework_block "invalid Edge spill mode" ;;
+    esac
+    # END FRAMEWORK_EDGE_SPILL_ARGS
     # The operator withdrew the old hybrid/fixed-frequency and
     # thermal-emergency-return policy. Refuse BOTH read-only full-run
     # admission and live sessions before claiming Data or stopping Android.
@@ -2407,6 +2447,7 @@ if [ -z "$SELF_NS" ] || [ "$SELF_NS" != "$INIT_NS" ]; then
             fi
             [ "$FW_OWN_PRESENCE" = 0 ] || set -- "$@" own-presence-1
             [ "$FW_INTERACTION_PROFILE" = off ] || set -- "$@" interaction-swipe-60s
+            [ "$FW_EDGE_SPILL" = default ] || set -- "$@" "edge-spill-$FW_EDGE_SPILL"
         fi
         exec "$BB" nsenter -t 1 -m -- /system/bin/sh "$SELF" "$@"
     fi
@@ -2606,6 +2647,15 @@ if [ "$FRAMEWORK" = 1 ]; then
             "$BB" grep -aFq 'oneios-own-presence' "$STAGE/image/kernel.kc" 2>/dev/null ||
                 framework_block "staged kernel lacks readable 0082 own-presence marker"
         fi
+        if [ "$FW_EDGE_SPILL" != default ]; then
+            [ "$FW_STOCK:$FW_STARTUP_ONLY:$FW_DURATION:$FW_CPU_PROFILE:$FW_PERF_PROFILE:$FW_OWN_PRESENCE:$FW_INTERACTION_PROFILE:$FW_SOFT_THERMAL_OFF" = 1:0:180:default:frame:1:off:0 ] ||
+                framework_block "Edge A/B profile changed during admission"
+            for marker in oneios-edge-spill oneios-smp-complete oneios-fill-fast-fault; do
+                "$BB" grep -aFq "$marker" "$STAGE/image/kernel.kc" ||
+                    framework_block "Edge A/B kernel marker missing: $marker"
+            done
+        fi
+        echo "SM8850_EDGE_SPILL=$FW_EDGE_SPILL"
         echo "SM8850_OWN_PRESENCE=$FW_OWN_PRESENCE"
         if [ "$FW_INTERACTION_PROFILE" != off ]; then
             grep -Fq 'SM8850_INTERACTION_V1' "$X" 2>/dev/null ||
@@ -2733,6 +2783,8 @@ if [ "$FRAMEWORK" = 1 ]; then
             framework_setup_failed "could not record CPU placement profile"
         printf '%s\n' "$FW_OWN_PRESENCE" > "$CTL/framework.own-presence" ||
             framework_setup_failed "could not record own-presence profile"
+        printf '%s\n' "$FW_EDGE_SPILL" > "$CTL/framework.edge-spill" ||
+            framework_setup_failed "could not record Edge spill profile"
         printf '%s\n' "$FW_INTERACTION_PROFILE" > "$CTL/framework.interaction-profile" ||
             framework_setup_failed "could not record interaction profile"
         if [ "$FW_STOCK" = 1 ]; then
