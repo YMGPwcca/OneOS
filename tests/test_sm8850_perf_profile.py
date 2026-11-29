@@ -47,6 +47,21 @@ class PerfProfile(unittest.TestCase):
         self.assertLess(SOURCE.index("grep -Fq 'SM8850_CPU_PROFILE=PRIME_FIRST_ACTIVE'"),
                         SOURCE.index('APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP'))
 
+    def test_stock_guest_candidate_is_explicit_and_fail_closed(self):
+        self.assertIn('180:stock-ui-v1:perf-frame:cpu-default:own-presence-1', SOURCE)
+        self.assertIn('guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET', SOURCE)
+        claim = SOURCE.index('APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP')
+        self.assertLess(SOURCE.index('guest CPU kernel identity mismatch'), claim)
+        self.assertLess(SOURCE.index('guest CPU kernel marker missing'), claim)
+        body = 'MODE=$1\nFW_OWN_PRESENCE=0\nFW_CPU_PROFILE=default\nFW_PERF_PROFILE=off\n'
+        body += block("FRAMEWORK_OWN_PRESENCE_ARGS") + block("FRAMEWORK_CPU_PROFILE_ARGS") + block("FRAMEWORK_PERF_PROFILE_ARGS")
+        body += '\nprintf "%s\\n" "$FW_OWN_PRESENCE" "$FW_CPU_PROFILE" "$FW_PERF_PROFILE" "$@"'
+        for args in (["--framework-check", "run", "180", "stock-ui-v1"],
+                     ["--framework-session", "run", "ACK", "SESSION", "RISK", "180", "stock-ui-v1"]):
+            p = subprocess.run(["sh", "-c", body, "test", *args, "perf-frame", "cpu-default", "own-presence-1"],
+                               check=True, capture_output=True, text=True)
+            self.assertEqual(["1", "default", "frame", *args], p.stdout.splitlines())
+
     def test_unknown_token_is_not_stripped(self):
         body = 'MODE=$1\nFW_PERF_PROFILE=off\n' + block("FRAMEWORK_PERF_PROFILE_ARGS")
         body += '\nprintf "%s\\n" "$FW_PERF_PROFILE" "$@"'

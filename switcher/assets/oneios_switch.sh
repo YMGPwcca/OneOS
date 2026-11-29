@@ -1704,7 +1704,10 @@ case "$MODE" in
             own_boot_arg=
             case "$own_presence" in
                 0) ;;
-                1) own_boot_arg=' oneios-own-presence=1' ;;
+                1) own_boot_arg=' oneios-own-presence=1'
+                   if [ "$(cat /data/control/framework.stock-profile 2>/dev/null)" = ui-v1 ]; then
+                       own_boot_arg="$own_boot_arg oneios-cpu-diag=1"
+                   fi ;;
                 *) die_inner "invalid full-session own-presence profile" ;;
             esac
             echo "ONEIOS_OWN_PRESENCE_REQUESTED=$own_presence"
@@ -2111,6 +2114,13 @@ if [ "$FRAMEWORK" = 1 ]; then
             # duration, CPU budget, perf combination or legacy-risk bypass.
             # perf-frame is a fixed trace choice for this boot experiment.
             case "$MODE:$#" in
+                --framework-check:7)
+                    [ "$3:$4:$5:$6:$7" = 180:stock-ui-v1:perf-frame:cpu-default:own-presence-1 ] ||
+                        framework_block "invalid stock guest-CPU candidate profile" ;;
+                --framework-session:10)
+                    [ "$6:$7:$8:$9:${10}" = 180:stock-ui-v1:perf-frame:cpu-default:own-presence-1 ] &&
+                        [ "$5" = I_ACCEPT_SM8850_FIRST_STOCK_BOOT_180S_REBOOT_RISK ] ||
+                        framework_block "invalid stock guest-CPU candidate profile or acknowledgement" ;;
                 --framework-check:5)
                     [ "$3:$4:$5" = 180:stock-ui-v1:perf-frame ] ||
                         framework_block "only explicit stock boot 180s + perf-frame admitted" ;;
@@ -2283,8 +2293,11 @@ if [ "$FRAMEWORK" = 1 ]; then
         if [ "$FW_STOCK" = 1 ]; then
             { [ "$FW_PROFILE_ARG" = stock-ui-v1 ] ||
                 { [ "$FW_STARTUP_ONLY" = 1 ] && [ "$FW_PROFILE_ARG" = stock-startup-v1 ]; }; } && [ -z "${ONEIOS_SM8850_EXPERIMENT_NO_SOFT_THERMAL:-}" ] &&
-                [ "$FW_INTERACTION_PROFILE" = off ] && [ "$FW_OWN_PRESENCE" = 0 ] ||
-                framework_block "stock UI profile cannot combine legacy thermal, input-script or own-presence modes"
+                [ "$FW_INTERACTION_PROFILE" = off ] &&
+                { [ "$FW_OWN_PRESENCE" = 0 ] ||
+                  { [ "$FW_STARTUP_ONLY" = 0 ] && [ "$FW_CPU_PROFILE" = default ] &&
+                    [ "$FW_PERF_PROFILE" = frame ]; }; } ||
+                framework_block "stock UI profile cannot combine legacy thermal, input-script or unqualified guest CPU modes"
         elif [ "$FW_PROFILE_ARG" = I_ACCEPT_SOFT_GUARD_OFF_180S ]; then
             FW_SOFT_THERMAL_OFF=1
         elif [ "$MODE" = --framework-check ] &&
@@ -2387,7 +2400,11 @@ if [ -z "$SELF_NS" ] || [ "$SELF_NS" != "$INIT_NS" ]; then
         # them in canonical order before re-entering init's namespace.
         if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ]; then
             [ "$FW_PERF_PROFILE" = off ] || set -- "$@" "perf-$FW_PERF_PROFILE"
-            [ "$FW_CPU_PROFILE" = default ] || set -- "$@" cpu-legacy
+            if [ "$FW_CPU_PROFILE" != default ]; then
+                set -- "$@" cpu-legacy
+            elif [ "$FW_OWN_PRESENCE" = 1 ]; then
+                set -- "$@" cpu-default
+            fi
             [ "$FW_OWN_PRESENCE" = 0 ] || set -- "$@" own-presence-1
             [ "$FW_INTERACTION_PROFILE" = off ] || set -- "$@" interaction-swipe-60s
         fi
@@ -2568,6 +2585,21 @@ if [ "$FRAMEWORK" = 1 ]; then
         grep -Fq 'SM8850_FULL_BRIDGES=ACTIVE' "$X" 2>/dev/null ||
             framework_block "staged xnuhost lacks full bridges=1 Framework profile; rebuild and upgrade the native runtime before rearming Data"
         if [ "$FW_OWN_PRESENCE" = 1 ]; then
+            if [ "$FW_STOCK" = 1 ]; then
+                # Host-side package generation substitutes the audited collection digest.
+                # Source checkout alone can never admit the experimental guest.
+                guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET
+                case "$guest_pin" in ''|*[!0-9a-f]*) framework_block "guest CPU kernel candidate is not pinned" ;; esac
+                [ "${#guest_pin}" = 64 ] &&
+                    root_only "$STAGE/image/kernel.kc" &&
+                    [ "$(sha256sum "$STAGE/image/kernel.kc" | cut -d' ' -f1)" = "$guest_pin" ] ||
+                    framework_block "guest CPU kernel identity mismatch"
+                for marker in oneios-protect-runs oneios-cpu-diag; do
+                    "$BB" grep -aFq "$marker" "$STAGE/image/kernel.kc" ||
+                        framework_block "guest CPU kernel marker missing: $marker"
+                done
+                echo "SM8850_GUEST_CPU_KERNEL_SHA256=$guest_pin"
+            fi
             "$BB" grep -aFq 'oneios-own-presence' "$STAGE/image/kernel.kc" 2>/dev/null ||
                 framework_block "staged kernel lacks readable 0082 own-presence marker"
         fi
