@@ -2,6 +2,7 @@
 """Offline shell contract for full takeover telemetry; never contacts a device."""
 from pathlib import Path
 import os
+import hashlib
 import subprocess
 import tempfile
 import unittest
@@ -173,6 +174,64 @@ framework_edge_panel_on
         self.assertLess(body.index("framework_stock_admitted ||"),body.index('set -- "$@" --stock-panel-on'))
         self.assertLess(body.index("framework_stock_panel_dex ||"),body.index('set -- "$@" --stock-panel-on'))
         self.assertEqual(1,SOURCE.count('set -- "$@" --stock-panel-on'))
+
+    def test_stock_artifact_gate_selects_exact_dex_only_for_edge(self):
+        pins = {
+            "xnuhost": "edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41",
+            "oneios-stock-session": "aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d",
+            "oneios-display": "b670ddbc1d9fbcb02fe40e74553cff4ac73d939ea9cb64bbe9e4528a0f07a24c",
+            "oneios-display.dex": "44cc35c41dfeeea389301cd01f54bbdc8813a1515565650af9887ea3f3e98ced",
+            "liboneios-display.so": "62728b9cbcbb1b16c7154abea4d90df3febb454bc4263c71afb10b523ba790c6",
+            "thermalctl": "527a81c056f304e0e0b462cf008c3ab791f10acd5b8a7ada9b67df7b1c56208f",
+        }
+        old = {name: ("original:" + name).encode() for name in pins}
+        new_dex = b"new exact display handoff candidate"
+        gate = block("STOCK_STARTUP_ARTIFACT_PIN")
+        for name, pin in pins.items():
+            self.assertEqual(1, gate.count(pin + ":" + name))
+            gate = gate.replace(pin, hashlib.sha256(old[name]).hexdigest())
+        panel = block("STOCK_PANEL_DEX_PIN")
+        marker = "ONEIOS_STOCK_DISPLAY_DEX_SHA256_UNSET"
+        self.assertEqual(1, panel.count(marker))
+        new_pin = hashlib.sha256(new_dex).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            bins = stage / "runtime/bin"
+            bins.mkdir(parents=True)
+            manifest = stage / "thermal.guard.manifest"
+            def check(mode, dex, expected, corrupt=None, boot="current", pinned=True):
+                for name,data in old.items():
+                    (bins / name).write_bytes(data)
+                (bins / "oneios-display.dex").write_bytes(dex)
+                if corrupt is not None:
+                    (bins / corrupt).write_bytes(b"corrupt")
+                manifest.write_text("v1 " + boot + " 28\n")
+                body = (
+                    'STAGE=$1\nFW_EDGE_SPILL=$2\n'
+                    'root_only() { [ -f "$1" ] && [ ! -L "$1" ]; }\n'
+                    'boot_id() { printf current; }\n'
+                    + panel.replace(marker, new_pin if pinned else marker)
+                    + gate + '\nframework_stock_startup_qualified'
+                )
+                p = subprocess.run(["sh","-c",body,"test",tmp,mode],
+                                   capture_output=True,text=True)
+                self.assertEqual(expected,p.returncode,(mode,corrupt,boot,pinned,p.stdout,p.stderr))
+                if expected == 0:
+                    self.assertEqual(mode != "default",
+                                     "STOCK_DISPLAY_DEX_ADMISSION=EXACT_EDGE_HANDOFF_PIN" in p.stdout)
+            check("default",old["oneios-display.dex"],0)
+            check("default",new_dex,1)
+            for mode in ("0","1","2"):
+                check(mode,new_dex,0)
+                check(mode,old["oneios-display.dex"],1)
+                check(mode,b"unrecognized dex",1)
+                check(mode,new_dex,1,pinned=False)
+                check(mode,new_dex,1,boot="stale")
+                for name in pins:
+                    check(mode,new_dex,1,corrupt=name)
+            check("3",new_dex,1)
+        claim=SOURCE.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP")
+        self.assertLess(SOURCE.index("framework_stock_startup_qualified ||"),claim)
 
     def test_unknown_token_is_not_stripped(self):
         body = 'MODE=$1\nFW_PERF_PROFILE=off\n' + block("FRAMEWORK_PERF_PROFILE_ARGS")

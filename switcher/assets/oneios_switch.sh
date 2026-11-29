@@ -619,8 +619,11 @@ framework_pid_alive() {
 # at the fixed deadline. Pin the exact six staged artifacts. This is
 # admission to a separate 180s experimental guest boot, NOT a qualified
 # high-temperature workload, hardware watchdog or 600s performance run.
+# BEGIN STOCK_STARTUP_ARTIFACT_PIN
 framework_stock_startup_qualified() {
-    local actual name want
+    local actual name want edge
+    edge=${FW_EDGE_SPILL:-default}
+    case "$edge" in default|0|1|2) ;; *) return 1 ;; esac
     for entry in \
         edc22242ab58f625e78c651afa6a2390bc2eefcbbfbfa6097a1c9a64a0222c41:xnuhost \
         aa0e102a00210a1d6a2100595e32d02f8df3701a6d241f11c098c7149ef08d0d:oneios-stock-session \
@@ -631,6 +634,14 @@ framework_stock_startup_qualified() {
     do
         want=${entry%%:*}
         name=${entry#*:}
+        # Only the separately admitted Edge profile uses the package's
+        # exact new display dex. The original stock profile still requires
+        # its startup-qualified dex. All five other pins remain unchanged.
+        if [ "$name" = oneios-display.dex ] && [ "$edge" != default ]; then
+            framework_stock_panel_dex || return 1
+            echo "STOCK_DISPLAY_DEX_ADMISSION=EXACT_EDGE_HANDOFF_PIN"
+            continue
+        fi
         root_only "$STAGE/runtime/bin/$name" || return 1
         actual=$(sha256sum "$STAGE/runtime/bin/$name") || return 1
         [ "${actual%% *}" = "$want" ] || return 1
@@ -639,6 +650,7 @@ framework_stock_startup_qualified() {
         [ "$(awk 'NR==1 {print $2}' "$STAGE/thermal.guard.manifest")" = "$(boot_id)" ] || return 1
     return 0
 }
+# END STOCK_STARTUP_ARTIFACT_PIN
 framework_stock_mode() {
     [ "$FRAMEWORK" = 1 ] &&
         [ "$(cat "$CTL/framework.mode" 2>/dev/null)" = run ] || return 1
