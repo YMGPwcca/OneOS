@@ -771,6 +771,24 @@ framework_recovery_ready() {
     case " $(cat "$T/sys/power/wake_lock" 2>/dev/null) " in *" oneios_session "*) ;; *) return 1 ;; esac
 }
 
+# BEGIN FRAMEWORK_EDGE_PANEL_GATE
+# A suspend wakelock is not a display power request. Require the same
+# panel0 sysfs evidence used by the host observer; never write panel power,
+# send input, change display settings or bypass the stock thermal owner.
+framework_edge_panel_on() (
+    panel="$T/sys/class/backlight/panel0-backlight"
+    actual=$(cat "$panel/actual_brightness" 2>/dev/null) || return 1
+    maximum=$(cat "$panel/max_brightness" 2>/dev/null) || return 1
+    power=$(cat "$panel/bl_power" 2>/dev/null) || return 1
+    for value in "$actual" "$maximum" "$power"; do
+        case "$value" in ''|*[!0-9]*) return 1 ;; esac
+        [ "${#value}" -le 8 ] || return 1
+    done
+    printf 'EDGE_PANEL_SAMPLE actual_brightness=%s max_brightness=%s bl_power=%s\n' "$actual" "$maximum" "$power"
+    [ "$actual" -gt 0 ] && [ "$actual" -le "$maximum" ] && [ "$power" = 0 ]
+)
+# END FRAMEWORK_EDGE_PANEL_GATE
+
 stop_android_framework() {
     [ "$FRAMEWORK" = 0 ] || framework_recovery_ready || return 1
     if [ "$FRAMEWORK" = 1 ] && [ "${FW_SOFT_THERMAL_OFF:-0}" = 1 ]; then
@@ -2710,6 +2728,12 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 # The app's experimental tick (root's switch verb passes it on).
 [ "$APP" != 1 ] || [ "${ONEIOS_ACK_EXPERIMENTAL:-0}" = 1 ] || refuse "the experimental tick was not given"
 
+if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ] && [ "${FW_EDGE_SPILL:-default}" != default ]; then
+    framework_edge_panel_on ||
+        framework_block "Edge A/B requires lit panel; unlock One UI and keep the screen on"
+    echo "EDGE_PANEL_PREFLIGHT=PASS"
+fi
+
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
 if [ "$MODE" = --check ] || [ "$MODE" = --framework-check ]; then
     echo "PREFLIGHT OK"
@@ -3128,6 +3152,19 @@ case "$FRAMEWORK:$shmem_mode" in
         fi ;;
 esac
 return_asked && { release_stop_lock; end_for_return "One UI's framework was stopped"; }
+# Recheck under the existing stop lock before spending the fresh clone.
+# If the panel timed out during prearm, use the existing early-return
+# path: no stopped marker, no Data claim, no forced panel/clock changes.
+if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ] && [ "${FW_EDGE_SPILL:-default}" != default ]; then
+    if ! framework_edge_panel_on; then
+        release_stop_lock
+        echo "EDGE_PANEL_STOP_GATE=REFUSED; KEEP_ONEUI_SCREEN_ON"
+        $SH "$SELF_RETURN" switch-panel-off
+        exit 4
+    fi
+    echo "EDGE_PANEL_STOP_GATE=PASS"
+    return_asked && { release_stop_lock; end_for_return "One UI's framework was stopped"; }
+fi
 # BEGIN SM8850_DATA_CLAIM_AT_STOP_GATE
 # Both start.lock and stop.lock are held. All panel wake, recovery readiness
 # and return-request gates have passed. No writable guest mount/open or

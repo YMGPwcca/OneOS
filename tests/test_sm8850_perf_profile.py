@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import subprocess
+import tempfile
 import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / "switcher/assets/oneios_switch.sh").read_text()
@@ -116,6 +117,34 @@ class PerfProfile(unittest.TestCase):
                      ("0","1","default","frame","startup-v1","180"),
                      ("0","1","default","frame","ui-v1","600")):
             self.assertEqual(71, subprocess.run(["sh","-c",body,"test",*args],capture_output=True).returncode)
+
+    def test_edge_panel_gate_fails_closed_before_data_claim(self):
+        body = block("FRAMEWORK_EDGE_PANEL_GATE") + '\nT=$1\nframework_edge_panel_on'
+        with tempfile.TemporaryDirectory() as tmp:
+            panel = Path(tmp) / "sys/class/backlight/panel0-backlight"
+            panel.mkdir(parents=True)
+            cases = (
+                ("314","12750","0",0), ("1","12750","0",0),
+                ("0","12750","4",1), ("314","12750","4",1),
+                ("0","12750","0",1), ("12751","12750","0",1),
+                ("314","0","0",1), ("","12750","0",1),
+                ("3x","12750","0",1), ("314","12750","NA",1),
+                ("999999999","12750","0",1), ("314","12750",None,1),
+            )
+            for actual, maximum, power, expected in cases:
+                for name,value in (("actual_brightness",actual),("max_brightness",maximum),("bl_power",power)):
+                    p = panel / name
+                    if value is None:
+                        p.unlink(missing_ok=True)
+                    else:
+                        p.write_text(value+"\n")
+                proc = subprocess.run(["sh","-c",body,"test",tmp],capture_output=True,text=True)
+                self.assertEqual(expected,proc.returncode,(actual,maximum,power,proc.stdout,proc.stderr))
+        claim=SOURCE.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP")
+        self.assertLess(SOURCE.index("EDGE_PANEL_PREFLIGHT=PASS"),claim)
+        self.assertLess(SOURCE.index("EDGE_PANEL_STOP_GATE=PASS"),claim)
+        self.assertIn('$SH "$SELF_RETURN" switch-panel-off',SOURCE)
+        self.assertNotIn('> "$panel/',block("FRAMEWORK_EDGE_PANEL_GATE"))
 
     def test_unknown_token_is_not_stripped(self):
         body = 'MODE=$1\nFW_PERF_PROFILE=off\n' + block("FRAMEWORK_PERF_PROFILE_ARGS")
