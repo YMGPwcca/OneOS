@@ -51,6 +51,8 @@ class PerfProfile(unittest.TestCase):
         self.assertIn('180:stock-ui-v1:perf-frame:cpu-default:own-presence-1', SOURCE)
         self.assertIn('guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET', SOURCE)
         claim = SOURCE.index('APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP')
+        self.assertIn("grep -Fq 'STOCK_OWNER_GUEST_CPU_PROFILE=1'", SOURCE)
+        self.assertLess(SOURCE.index('stock owner lacks explicit guest CPU profile admission'), claim)
         self.assertLess(SOURCE.index('guest CPU kernel identity mismatch'), claim)
         self.assertLess(SOURCE.index('guest CPU kernel marker missing'), claim)
         body = 'MODE=$1\nFW_OWN_PRESENCE=0\nFW_CPU_PROFILE=default\nFW_PERF_PROFILE=off\n'

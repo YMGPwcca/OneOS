@@ -2586,6 +2586,9 @@ if [ "$FRAMEWORK" = 1 ]; then
             framework_block "staged xnuhost lacks full bridges=1 Framework profile; rebuild and upgrade the native runtime before rearming Data"
         if [ "$FW_OWN_PRESENCE" = 1 ]; then
             if [ "$FW_STOCK" = 1 ]; then
+                "$STAGE/runtime/bin/oneios-stock-session" --build-info |
+                    grep -Fq 'STOCK_OWNER_GUEST_CPU_PROFILE=1' ||
+                    framework_block "stock owner lacks explicit guest CPU profile admission"
                 # Host-side package generation substitutes the audited collection digest.
                 # Source checkout alone can never admit the experimental guest.
                 guest_pin=ONEIOS_CPU_GUEST_KERNEL_SHA256_UNSET
