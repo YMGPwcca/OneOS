@@ -35,6 +35,12 @@ import dev.oneuiproject.oneui.R as Icons
  */
 class OneiosActivity : EdgeToEdgeActivity() {
     private lateinit var picker: OneiosPicker
+    private val drivers by lazy { java.io.File(filesDir, "oneios-driver-candidates") }
+    private val driverIo = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var driverBusy = false
+    private val driverPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && !driverBusy) importDriver(uri)
+    }
     private lateinit var actionTextColors: ColorStateList
     private var unsubscribe: (() -> Unit)? = null
 
@@ -113,6 +119,108 @@ class OneiosActivity : EdgeToEdgeActivity() {
         unsubscribe?.invoke()
         unsubscribe = null
         super.onStop()
+    }
+
+    // App-private candidate library. No root calls and no activation until
+    // the image-specific owner-trust/admission protocol supports driver swaps.
+    private fun driverFiles() = drivers.listFiles()?.filter {
+        it.isFile && it.name.matches(Regex("[0-9a-f]{64}\\.gpuaddon"))
+    }?.sortedBy { it.name } ?: emptyList()
+
+    private fun checkedDriver(file: java.io.File): String {
+        val info = com.fahadali.oneos.core.model.DriverAddon.inspect(file)
+        val json = org.json.JSONObject(info.manifest)
+        require(json.getInt("schema") == 1 && json.getString("target") == info.target &&
+            json.getString("transport") == "darwin-virtgpu-drm") { "Unsupported driver manifest" }
+        val profile = json.getString("profile")
+        require(profile in setOf("baseline", "sm8850-interactive", "sm8850-rt")) { "Unknown driver profile" }
+        val hashes = json.getJSONObject("files")
+        for ((name, kind) in listOf("NativeAdrenoMetal" to 8, "libvulkan_freedreno.dylib" to 6)) {
+            val entry = info.entries.getValue(name)
+            val expected = hashes.getJSONObject(name)
+            require(expected.getLong("bytes") == entry.bytes && expected.getString("sha256") == entry.sha256 &&
+                expected.getString("arch") == "arm64e" && expected.getString("platform") == "ios" &&
+                expected.getInt("filetype") == kind && expected.getInt("page_size") == 4096) { "Driver manifest mismatch: $name" }
+        }
+        if (profile == "sm8850-rt") {
+            require(json.getString("runtime") == "rt" &&
+                json.getString("upstream") == "d96f6b998face6e57f346bf869727047c15716ca" &&
+                json.getString("runtime_pin") == "89fb4207967f7a354d3ae96b9d5f09d3ba852ad4") { "Unsupported RT source identity" }
+        }
+        return profile + "\n" + info.target + "\nSHA-256: " + com.fahadali.oneos.core.model.DriverAddon.sha256(file) +
+            "\n\nFormat and payload hashes checked. Not authenticated or admitted; not active."
+    }
+
+    private fun driverDialog() {
+        if (driverBusy || isFinishing || isDestroyed) return
+        val files = driverFiles()
+        val builder = androidx.appcompat.app.AlertDialog.Builder(this).setTitle("GPU driver candidates")
+            .setNeutralButton("Import") { _, _ -> driverPicker.launch(arrayOf("application/octet-stream", "*/*")) }
+            .setPositiveButton("Close", null)
+        if (files.isEmpty()) builder.setMessage("Import a OneiOS .gpuaddon to inspect it. Android ELF drivers cannot be loaded by the iOS guest. Import never changes the active driver.")
+        else builder.setItems(files.map { it.name.take(12) + " · " + it.length() / (1024 * 1024) + " MiB" }.toTypedArray()) { _, i -> inspectDriver(files[i]) }
+        builder.show()
+    }
+
+    private fun driverResult(result: Result<String>, file: java.io.File? = null) {
+        if (isDestroyed || isFinishing) return
+        driverBusy = false
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this).setTitle("GPU driver candidate")
+            .setMessage(result.getOrElse { it.message ?: "Driver inspection failed" })
+            .setPositiveButton("Close", null)
+        if (file != null) dialog.setNeutralButton("Remove") { _, _ -> file.delete(); driverDialog() }
+        dialog.show()
+    }
+
+    private fun inspectDriver(file: java.io.File) {
+        if (driverBusy) return
+        driverBusy = true
+        driverIo.execute {
+            val result = runCatching {
+                require(com.fahadali.oneos.core.model.DriverAddon.sha256(file) + ".gpuaddon" == file.name) { "Stored addon changed" }
+                checkedDriver(file)
+            }
+            runOnUiThread { driverResult(result, file) }
+        }
+    }
+
+    private fun importDriver(uri: android.net.Uri) {
+        if (driverBusy) return
+        driverBusy = true
+        driverIo.execute {
+            val result = runCatching {
+                check(drivers.isDirectory || drivers.mkdirs()) { "Cannot create candidate library" }
+                val tmp = java.io.File.createTempFile("import-", ".tmp", drivers)
+                try {
+                    val source = contentResolver.openInputStream(uri) ?: error("Cannot open selected file")
+                    source.use { input -> tmp.outputStream().use { out ->
+                        val buffer = ByteArray(65536)
+                        var size = 0L
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            size += n
+                            require(size <= com.fahadali.oneos.core.model.DriverAddon.MAX_FILE) { "Driver exceeds 64 MiB" }
+                            out.write(buffer, 0, n)
+                        }
+                    } }
+                    val details = checkedDriver(tmp)
+                    val dest = java.io.File(drivers, com.fahadali.oneos.core.model.DriverAddon.sha256(tmp) + ".gpuaddon")
+                    if (dest.exists()) require(com.fahadali.oneos.core.model.DriverAddon.sha256(dest) + ".gpuaddon" == dest.name) { "Existing candidate is corrupt" }
+                    else {
+                        require(driverFiles().size < 8) { "Remove an old candidate first (limit 8)" }
+                        check(tmp.renameTo(dest)) { "Cannot store candidate" }
+                    }
+                    details + "\n\nSaved to the candidate library."
+                } finally { tmp.delete() }
+            }
+            runOnUiThread { driverResult(result) }
+        }
+    }
+
+    override fun onDestroy() {
+        driverIo.shutdown()
+        super.onDestroy()
     }
 
     private fun render(s: OneiosJob.State) {
@@ -234,6 +342,9 @@ class OneiosActivity : EdgeToEdgeActivity() {
         val tools = PrebootCards.section(column, getString(R.string.oneios_tools))
         PrebootCards.row(tools, getString(R.string.oneios_checks), getString(R.string.oneios_checks_line), chevron = true) {
             startActivity(OneiosChecksActivity.intent(this))
+        }
+        PrebootCards.row(tools, "GPU drivers", "Inspect and store driver candidates; no live driver changes", chevron = true, enabled = idle) {
+            driverDialog()
         }
         if (st?.runtime != null) {
             PrebootCards.row(tools, getString(R.string.oneios_make_image), getString(R.string.oneios_make_image_line), chevron = true,
