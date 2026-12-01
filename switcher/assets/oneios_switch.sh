@@ -1814,6 +1814,19 @@ case "$MODE" in
             esac
             echo "ONEIOS_EDGE_SPILL_REQUESTED=$edge_spill"
             # END FRAMEWORK_EDGE_RUNTIME_ARGS
+            # BEGIN FRAMEWORK_DISPLAY_QUERY_RETRY
+            if [ "$STOCK_INNER:$edge_spill" = 1:0 ]; then
+                # iPhone18,2 / 24A446, cache UUID
+                # 77BC8C63-93DA-3E9B-BB9C-0BE2AF0C0E17. Preserve
+                # QuartzCore's retryable error set, 500ms backoff and abort.
+                # Only the client-side retry budget changes (5s -> 20s).
+                # The hosted kernel checks original bytes at page-in.
+                grep -qx 'build=24A446' /data/image.conf ||
+                    die_inner "display retry fixup requires image build 24A446"
+                set -- "$@" --set text-fixup=dyld_shared_cache_arm64e.01,40ea868,0090621e,0090661e
+                echo "ONEIOS_CA_DISPLAY_QUERY_RETRY_REQUESTED=20S; ORIGINAL_BYTES_CHECK_REQUIRED"
+            fi
+            # END FRAMEWORK_DISPLAY_QUERY_RETRY
             interaction_profile=$(cat /data/control/framework.interaction-profile 2>/dev/null) ||
                 die_inner "missing full-session interaction profile"
             case "$interaction_profile" in
@@ -2742,6 +2755,16 @@ if [ "$FRAMEWORK" = 1 ]; then
                 "$BB" grep -aFq "$marker" "$STAGE/image/kernel.kc" ||
                     framework_block "Edge A/B kernel marker missing: $marker"
             done
+        fi
+        if [ "$FW_STOCK:$FW_EDGE_SPILL" = 1:0 ]; then
+            [ "$I_BUILD" = 24A446 ] ||
+                framework_block "display retry fixup requires image build 24A446"
+            # Reject a different SystemOS even if it claims the same build.
+            # This is the previously observed stage inventory; image
+            # admission and the kernel's per-page original-byte checks
+            # remain authoritative. No extra full-image read at stop.
+            grep -Fxq 'a41d72a64d6e671239c72f6fef039a8b3d31cbcc1258b87948de00f23ba11a4b  systemos.img' "$STAGE/image.sha256" ||
+                framework_block "display retry fixup requires exact SystemOS inventory pin"
         fi
         echo "SM8850_EDGE_SPILL=$FW_EDGE_SPILL"
         echo "SM8850_OWN_PRESENCE=$FW_OWN_PRESENCE"

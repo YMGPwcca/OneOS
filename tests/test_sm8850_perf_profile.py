@@ -119,6 +119,32 @@ class PerfProfile(unittest.TestCase):
                      ("0","1","default","frame","ui-v1","600")):
             self.assertEqual(71, subprocess.run(["sh","-c",body,"test",*args],capture_output=True).returncode)
 
+    def test_display_query_retry_exact_stock_edge0(self):
+        body = block("FRAMEWORK_DISPLAY_QUERY_RETRY")
+        body = body.replace("/data/image.conf", '"$IMAGE_CONF"')
+        body = ('die_inner() { exit 70; }\nSTOCK_INNER=$1\nedge_spill=$2\n'
+                'IMAGE_CONF=$3\nset -- --set frame-trace=1\n') + body
+        body += '\nprintf "ARG=%s\\n" "$@"'
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "image.conf"
+            for build, stock, edge, want, requested in (
+                ("24A446","1","0",0,True),
+                ("24A446","1","1",0,False),
+                ("24A446","1","2",0,False),
+                ("24A446","0","0",0,False),
+                ("24A447","1","0",70,False),
+            ):
+                conf.write_text("format=1\nbuild=" + build + "\n")
+                p = subprocess.run(["sh","-c",body,"test",stock,edge,str(conf)],
+                                   text=True,capture_output=True)
+                self.assertEqual(p.returncode,want,p.stdout+p.stderr)
+                self.assertEqual(requested,
+                    "ARG=text-fixup=dyld_shared_cache_arm64e.01,40ea868,0090621e,0090661e" in p.stdout.splitlines())
+                if want == 0:
+                    self.assertIn("ARG=frame-trace=1",p.stdout)
+        self.assertLess(SOURCE.index("display retry fixup requires exact SystemOS inventory pin"),
+                        SOURCE.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP"))
+
     def test_edge_panel_gate_fails_closed_before_data_claim(self):
         body = block("FRAMEWORK_EDGE_PANEL_GATE") + '''
 T=$1
