@@ -293,7 +293,7 @@ data class OneiosRelease(
  * with `<that name>.sha256` beside it. The latest release, or a pinned tag.
  */
 object OneiosReleases {
-    const val REPO = "akshaynexus/OneiOS"
+    const val REPO = "YMGPwcca/OneiOS"
     const val PAGE_URL = "https://github.com/$REPO/releases"
     const val LATEST_API = "https://api.github.com/repos/$REPO/releases/latest"
     private const val DOWNLOAD_PREFIX = "https://github.com/$REPO/releases/download/"
@@ -330,7 +330,7 @@ object OneiosReleases {
         val tag = root["tag_name"] as? String ?: error("the release answer names no tag")
         if (!validTag(tag)) error("release tag '${tag.take(40)}'")
         val assets = (root["assets"] as? List<*>).orEmpty().mapNotNull { it as? Map<*, *> }
-        fun url(a: Map<*, *>): String? = (a["browser_download_url"] as? String)?.takeIf { it.startsWith(DOWNLOAD_PREFIX) }
+        fun url(a: Map<*, *>): String? = (a["browser_download_url"] as? String)?.takeIf { it == "$DOWNLOAD_PREFIX$tag/${a["name"]}" }
         val candidates = assets.filter { a -> (a["name"] as? String)?.let(ASSET::matches) == true }
         if (candidates.isEmpty()) error("release $tag has no runtime package (oneios-runtime-<version>-arm64.tar.zst)")
         if (candidates.size > 1) error("release $tag has ${candidates.size} runtime packages")

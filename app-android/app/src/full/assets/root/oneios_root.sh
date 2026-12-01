@@ -195,7 +195,11 @@ stage_recover() { # kind (validated by caller)
         done
         [ -n "$T" ] || sync
     fi
-    rm -rf "$j" || die "could not clear activation journal"
+    # Remove the journal name atomically, before deleting any backup data.
+    garbage="$j.done-$"
+    mv "$j" "$garbage" || die "could not retire activation journal"
+    [ -n "$T" ] || sync
+    rm -rf "$garbage" || die "could not clear activation journal"
 }
 stage_activate() { # kind
     j="$STAGE/$1.activate"
