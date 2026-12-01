@@ -8,6 +8,7 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import com.fahadali.oneos.BuildConfig
 import com.fahadali.oneos.core.model.AppUpdate
+import com.fahadali.oneos.core.model.OneiosAppRelease
 import com.fahadali.oneos.core.model.SuState
 import com.fahadali.oneos.core.root.RootScript
 import com.fahadali.oneos.core.root.SuProbe
@@ -93,13 +94,20 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
         update(state.copy(phase = Phase.CHECKING, message = null))
         executor.execute {
             val testUrl = AppUpdate.testUrl(testCode(app))
-            val test = testUrl != null
-            val r = runCatching { AppUpdate.parse(fetchText(testUrl ?: AppUpdate.URL), test).getOrThrow() }
+            val r = runCatching {
+                if (testUrl != null) AppUpdate.parse(fetchText(testUrl), test = true).getOrThrow()
+                else {
+                    val releaseText = fetchText(OneiosAppRelease.API, maxBytes = 1024 * 1024, allowMissing = true)
+                    val release = releaseText.takeIf { it.isNotEmpty() }?.let(OneiosAppRelease::parse)
+                    release?.takeIf { it.versionCode > BuildConfig.VERSION_CODE }?.let { it.update(fetchText(it.shaUrl)) }
+                }
+            }
             prefs.edit().putLong("checked", now).apply()
             val u = r.getOrNull()
             update(
                 when {
-                    u == null -> State(Phase.FAILED, message = "Could not check for an update: ${r.exceptionOrNull()?.message ?: "no answer"}")
+                    r.isFailure -> State(Phase.FAILED, message = "Could not check for an update: ${r.exceptionOrNull()?.message ?: "no answer"}")
+                    u == null -> State(Phase.CURRENT)
                     u.newerThan(BuildConfig.VERSION_CODE) -> State(Phase.AVAILABLE, u)
                     else -> State(Phase.CURRENT, u)
                 },
@@ -252,14 +260,17 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
         }
     }
 
-    private fun fetchText(url: String): String {
+    private fun fetchText(url: String, maxBytes: Int = 4096, allowMissing: Boolean = false): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 20_000
         c.readTimeout = 20_000
         c.instanceFollowRedirects = true
         try {
+            if (allowMissing && c.responseCode == HttpURLConnection.HTTP_NOT_FOUND) return ""
             if (c.responseCode != HttpURLConnection.HTTP_OK) throw IOException("HTTP ${c.responseCode}")
-            return c.inputStream.use { it.readNBytes(4097) }.toString(Charsets.UTF_8)
+            val bytes = c.inputStream.use { it.readNBytes(maxBytes + 1) }
+            if (bytes.size > maxBytes) throw IOException("update metadata is too large")
+            return bytes.toString(Charsets.UTF_8)
         } finally {
             c.disconnect()
         }
