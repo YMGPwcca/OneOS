@@ -479,6 +479,27 @@ class OneiosScriptTest {
     }
 
     @Test
+    fun interruptedActivationRestoresOldGenerationOnBegin() = each { f ->
+        assertOk(f.runtime())
+        f.scripts()
+        assertOk(f.image())
+        val old = File(f.stage, "runtime.conf").readText()
+        val j = File(f.stage, "runtime.activate").apply { mkdir() }
+        File(j, "prepared").createNewFile()
+        for (name in listOf("runtime", "runtime.sha256", "runtime.ids", "runtime.conf")) {
+            assertTrue(File(f.stage, name).renameTo(File(j, name)))
+        }
+        File(f.stage, "runtime").mkdir()
+        File(f.stage, "runtime.conf").writeText("partial=1\n")
+        assertFalse(f.verb(OneiosRoot.Verb.STATUS).status.ready)
+        assertRefused(f.verb(OneiosRoot.Verb.SWITCH, listOf("100", "1")), "activation interrupted")
+        assertOk(f.verb(OneiosRoot.Verb.BEGIN, listOf("runtime")))
+        assertEquals(old, File(f.stage, "runtime.conf").readText())
+        assertFalse(j.exists())
+        assertTrue(f.verb(OneiosRoot.Verb.STATUS).status.ready)
+    }
+
+    @Test
     fun receiveChecksSizeHashAndPath() = each { f ->
         assertOk(f.verb(OneiosRoot.Verb.BEGIN, listOf("image")))
         assertRefused(f.receive("image", "os.img", ByteArray(10), sha = "0".repeat(64)), "did not arrive intact")

@@ -177,11 +177,65 @@ do_status() {
     say "@@OK status"
 }
 
+# A journal covers the directory and all three metadata files. A crash before
+# the committed marker restores the old generation at the next begin.
+# Switch preflight refuses even a partially prepared journal.
+stage_recover() { # kind (validated by caller)
+    j="$STAGE/$1.activate"
+    [ -e "$j" ] || [ -L "$j" ] || return 0
+    [ -d "$j" ] && mine "$j" || die "invalid activation journal"
+    if [ -f "$j/prepared" ] && [ ! -f "$j/committed" ]; then
+        for suffix in "" .sha256 .ids .conf; do
+            name="$1$suffix"
+            if [ -e "$j/$name" ]; then
+                rm -rf "$STAGE/$name" && mv "$j/$name" "$STAGE/$name" || die "could not restore $name"
+            elif [ -f "$j/absent-$name" ]; then
+                rm -rf "$STAGE/$name" || die "could not remove incomplete $name"
+            fi
+        done
+        [ -n "$T" ] || sync
+    fi
+    rm -rf "$j" || die "could not clear activation journal"
+}
+stage_activate() { # kind
+    j="$STAGE/$1.activate"
+    mkdir "$j" && own "$j" 0700 || die "another activation is pending"
+    for suffix in "" .sha256 .ids .conf; do
+        name="$1$suffix"
+        if [ -e "$STAGE/$name" ] || [ -L "$STAGE/$name" ]; then
+            mine "$STAGE/$name" || die "old $name is not root's"
+        else
+            touch "$j/absent-$name" || die "could not record absent $name"
+        fi
+    done
+    touch "$j/prepared" || die "could not prepare activation"
+    [ -n "$T" ] || sync
+    for suffix in "" .sha256 .ids .conf; do
+        name="$1$suffix"
+        if [ ! -f "$j/absent-$name" ]; then
+            mv "$STAGE/$name" "$j/$name" || { stage_recover "$1"; die "could not save $name"; }
+        fi
+    done
+    if mv "$STAGE/$1.new" "$STAGE/$1" &&
+        mv "$STAGE/$1.new.sha256" "$STAGE/$1.sha256" &&
+        mv "$STAGE/$1.new.ids" "$STAGE/$1.ids" &&
+        mv "$STAGE/$1.conf.new" "$STAGE/$1.conf"; then
+        [ -n "$T" ] || sync
+        touch "$j/committed" || { stage_recover "$1"; die "could not commit activation"; }
+        [ -n "$T" ] || sync
+        stage_recover "$1"
+    else
+        stage_recover "$1"
+        die "could not put the new $1 in place"
+    fi
+}
+
 do_begin() {
     [ $# -eq 1 ] || usage "begin <runtime|image>"
     kind_ok "$1"
     stage_ok
     session_open && refuse "an iOS session is running: return to One UI first"
+    stage_recover "$1"
     n="$STAGE/$1.new"
     [ ! -L "$n" ] || refuse "$n is a link"
     rm -rf "$n" "$STAGE/$1.new.sha256" "$STAGE/$1.new.ids" || die "could not clear $n"
@@ -331,16 +385,7 @@ do_finish() {
     # What was received is on the disk before it counts as staged: a switch may
     # end in a restart. Once, here, not after every file.
     [ -n "$T" ] || sync
-    # The old one aside, the new one in, then the old one gone. The guest's
-    # data ($STAGE/data) is not touched: a new runtime or image keeps it.
-    old="$STAGE/$kind.old-$$"
-    rm -f "$STAGE/$kind.conf"
-    if [ -e "$STAGE/$kind" ] || [ -L "$STAGE/$kind" ]; then
-        mv "$STAGE/$kind" "$old" || die "could not move the old $kind aside"
-    fi
-    mv "$n" "$STAGE/$kind" && mv -f "$sums" "$STAGE/$kind.sha256" && mv -f "$STAGE/$kind.new.ids" "$STAGE/$kind.ids" &&
-        mv -f "$c" "$STAGE/$kind.conf" || die "could not put the new $kind in place"
-    rm -rf "$old"
+    stage_activate "$kind"
     say "@@OK finish $kind $version"
 }
 

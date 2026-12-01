@@ -1201,6 +1201,9 @@ hard_reboot() { # <reason word> <why>
 stage_checks() {
     [ -d "$STAGE" ] && [ ! -L "$STAGE" ] || refuse "OneiOS is not set up on this phone ($STAGE is missing)"
     root_only "$STAGE" || refuse "$STAGE is not root's or is writable by others"
+    for k in runtime image; do
+        [ ! -e "$STAGE/$k.activate" ] && [ ! -L "$STAGE/$k.activate" ] || refuse "$k activation interrupted: import it again before switching"
+    done
     for f in oneios_switch.sh oneios_return.sh; do
         [ -f "$STAGE/$f" ] && root_only "$STAGE/$f" || refuse "$STAGE/$f is missing or not root's"
     done
