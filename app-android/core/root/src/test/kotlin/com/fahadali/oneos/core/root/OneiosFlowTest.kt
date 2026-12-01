@@ -234,6 +234,19 @@ class OneiosFlowTest {
     }
 
     @Test
+    fun returningSessionIsNotRunningOrReadyToSwitch() {
+        val st = status("stage present", runtime, image, "session open returning", "outcome none",
+            "ready 0 returning to One UI is still finishing: wait a moment and check again")
+        assertTrue(st.sessionOpen)
+        assertTrue(st.sessionReturning)
+        val v = flow(st)
+        assertEquals(OneiosFlow.Next.CHECK_AGAIN, v.next)
+        assertEquals(OneiosFix.CHECK_AGAIN, v.problem!!.fix)
+        assertFalse(v.ready)
+        assertEquals(OneiosFlow.Next.NOT_THIS_PHONE, flow(st, switchAllowed = false).next)
+    }
+
+    @Test
     fun aJobShowsOnItsStepAndItsFailureStaysThere() {
         val st = status("stage present", runtime, "image none", "session none never", "outcome none",
             "ready 0 no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app")
