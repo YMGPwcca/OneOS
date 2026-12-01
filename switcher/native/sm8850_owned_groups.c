@@ -23,6 +23,7 @@
 #define CGROUP_V1_MAGIC 0x27e0eb
 #define CGROUP_V2_MAGIC 0x63677270
 #define PERIOD_US 20000L
+#define UI_PERIOD_US 10000L
 #define MAX_WAIT_MS 2000u
 #define DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 
@@ -52,7 +53,7 @@ static bool valid_token(const char *token)
 }
 
 static bool valid_pct(unsigned pct) { return pct >= 10 && pct <= 100; }
-static long quota_for(unsigned pct) { return 1600L * pct; }
+static long quota_for(long period, unsigned pct) { return period * 8L * pct / 100L; }
 
 /* No O_CREAT, no symlink following, no caller-controlled filenames. */
 static int read_text(int dir, const char *name, char *buf, size_t cap)
@@ -193,8 +194,9 @@ static int verify_groups(struct oneios_owned_groups *g)
 
 static int verify_quota(struct oneios_owned_groups *g)
 {
-    if (expect_number(g->cpu, "cpu.cfs_period_us", PERIOD_US) ||
-        expect_number(g->cpu, "cpu.cfs_quota_us", quota_for(g->cpu_pct)))
+    if ((g->cpu_period_us != PERIOD_US && g->cpu_period_us != UI_PERIOD_US) ||
+        expect_number(g->cpu, "cpu.cfs_period_us", g->cpu_period_us) ||
+        expect_number(g->cpu, "cpu.cfs_quota_us", quota_for(g->cpu_period_us, g->cpu_pct)))
         return -1;
     long burst;
     if (read_number(g->cpu, "cpu.cfs_burst_us", &burst))
@@ -245,6 +247,7 @@ static int bind_parents(struct oneios_owned_groups *g, int cpu, int freezer,
     if (cpu < 0 || freezer < 0 || !valid_token(token) || !valid_pct(pct)) goto bad;
     snprintf(g->name, sizeof g->name, "oneios_guest.%s", token);
     g->cpu_id = cpu_id; g->freezer_id = freezer_id; g->cpu_pct = pct;
+    g->cpu_period_us = PERIOD_US;
     if (correct_fs(cpu, CGROUP_V1_MAGIC) || correct_fs(freezer, CGROUP_V2_MAGIC))
         goto bad;
     g->cpu = openat(cpu, g->name, DIR_FLAGS);
@@ -281,9 +284,9 @@ int oneios_owned_cpu_set(struct oneios_owned_groups *g, unsigned pct)
     if (g->fault) return refuse();
     if (verify_groups(g) || verify_quota(g)) goto fault;
     if (pct == g->cpu_pct) return 0; /* do not reset CFS bandwidth unnecessarily */
-    if (write_number(g->cpu, "cpu.cfs_quota_us", quota_for(pct)) ||
-        expect_number(g->cpu, "cpu.cfs_quota_us", quota_for(pct)) ||
-        expect_number(g->cpu, "cpu.cfs_period_us", PERIOD_US) ||
+    if (write_number(g->cpu, "cpu.cfs_quota_us", quota_for(g->cpu_period_us, pct)) ||
+        expect_number(g->cpu, "cpu.cfs_quota_us", quota_for(g->cpu_period_us, pct)) ||
+        expect_number(g->cpu, "cpu.cfs_period_us", g->cpu_period_us) ||
         verify_groups(g)) goto fault;
     g->cpu_pct = pct;
     return 0;
@@ -412,7 +415,7 @@ static int create_parents(struct oneios_owned_groups *g, int cp, int fp,
     if (create_leaf(cp, name, CGROUP_V1_MAGIC, true, &c, &ci) ||
         create_leaf(fp, name, CGROUP_V2_MAGIC, false, &f, &fi)) goto done;
     if (write_number(c, "cpu.cfs_period_us", PERIOD_US) ||
-        write_number(c, "cpu.cfs_quota_us", quota_for(pct)) ||
+        write_number(c, "cpu.cfs_quota_us", quota_for(PERIOD_US, pct)) ||
         empty_group(c) || empty_group(f) ||
         bind_parents(g, fcntl(cp, F_DUPFD_CLOEXEC, 0),
                         fcntl(fp, F_DUPFD_CLOEXEC, 0), token, ci, fi, pct)) goto done;
@@ -444,6 +447,29 @@ int oneios_owned_groups_create(struct oneios_owned_groups *g, const char *token,
                           open("/sys/fs/cgroup", DIR_FLAGS), token, initial_pct);
 #endif
 }
+/* A shorter refill interval can reduce burst-then-throttle latency without
+ * increasing allowed aggregate CPU time. Only the empty stock UI leaf may
+ * transition; any failure is terminal for this handle/session. */
+int oneios_owned_groups_prepare_ui_latency(struct oneios_owned_groups *g)
+{
+    if (!g || g->fault || g->cpu_period_us != PERIOD_US || g->cpu_pct != 10)
+        return refuse();
+    if (oneios_owned_groups_verify(g, false) ||
+        empty_group(g->cpu) || empty_group(g->freezer)) goto fault;
+    long quota = quota_for(UI_PERIOD_US, g->cpu_pct);
+    if (write_number(g->cpu, "cpu.cfs_quota_us", quota) ||
+        expect_number(g->cpu, "cpu.cfs_quota_us", quota) ||
+        empty_group(g->cpu) || empty_group(g->freezer) ||
+        write_number(g->cpu, "cpu.cfs_period_us", UI_PERIOD_US)) goto fault;
+    g->cpu_period_us = UI_PERIOD_US;
+    if (oneios_owned_groups_verify(g, false) ||
+        empty_group(g->cpu) || empty_group(g->freezer)) goto fault;
+    return 0;
+fault:
+    g->fault = true;
+    return -1;
+}
+
 /* Call only after the external owner retired all producers. A nonempty
  * group is never touched. A partial rmdir failure invalidates the handle;
  * report it and leave any remaining leaf for the trusted owner. */

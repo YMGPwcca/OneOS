@@ -173,6 +173,36 @@ framework_edge_panel_supported
         self.assertIn("if ! framework_edge_panel_supported || ! framework_stock_panel_dex; then",SOURCE)
         self.assertNotIn('> "$panel/',block("FRAMEWORK_EDGE_PANEL_GATE"))
 
+    def test_edge_awake_stop_gate_wakes_once_and_refuses_unproven(self):
+        body = block("FRAMEWORK_EDGE_PANEL_GATE") + '''
+framework_edge_power_dump() { cat "$T/power"; }
+timeout() {
+    printf '%s\\n' "$*" >> "$T/calls"
+    if [ "$MODE" = wake ]; then printf 'mWakefulness=Awake\\n' > "$T/power"; fi
+}
+T=$1; MODE=$2
+framework_edge_wake_before_stop
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            panel = root / "sys/class/backlight/panel0-backlight"
+            panel.mkdir(parents=True)
+            (panel / "bl_power").write_text("0\n")
+            for initial, mode, want, calls in (
+                ("Awake", "wake", 0, 0),
+                ("Dozing", "wake", 0, 1),
+                ("Dozing", "stay", 1, 1),
+                ("Unknown", "stay", 1, 1),
+            ):
+                (root / "power").write_text("mWakefulness=" + initial + "\n")
+                (root / "calls").write_text("")
+                result = subprocess.run(["sh", "-c", body, "test", tmp, mode],
+                                        capture_output=True, text=True)
+                self.assertEqual(want, result.returncode, result.stdout + result.stderr)
+                self.assertEqual(calls, len((root / "calls").read_text().splitlines()))
+        self.assertLess(SOURCE.index("if ! framework_edge_wake_before_stop; then"),
+                        SOURCE.index("# BEGIN SM8850_DATA_CLAIM_AT_STOP_GATE"))
+
     def test_stock_panel_handoff_is_pinned_and_owner_released(self):
         claim=SOURCE.index("APFS_DATA_CLONE=CONSUMED_ONE_SHOT_BEFORE_FRAMEWORK_STOP")
         self.assertLess(SOURCE.index("exact stock display power handoff dex not staged"),claim)

@@ -19,6 +19,7 @@ struct oneios_owned_groups {
     struct oneios_group_id cpu_id, freezer_id;
     char name[46]; /* oneios_guest. + 32 lowercase hex + NUL */
     unsigned cpu_pct;
+    long cpu_period_us; /* pinned for this private leaf; never change live */
     bool fault, freeze_confirmed;
 };
 
@@ -42,6 +43,11 @@ int oneios_owned_groups_remove_empty(struct oneios_owned_groups *);
 /* Terminal kill of the pinned private v2 leaf only. Never thaw or
  * claim GPU drain. Verify empty separately. */
 int oneios_owned_groups_kill(struct oneios_owned_groups *);
+
+/* Shorter refill interval for the stock UI candidate only. Requires fresh,
+ * empty, verified owned leaves before any worker joins. Same aggregate
+ * percentage; decrease quota before changing period. No live retuning. */
+int oneios_owned_groups_prepare_ui_latency(struct oneios_owned_groups *);
 
 /* Aggregate CFS bandwidth of eight CPUs; NOT MHz or utilization clamp. */
 int oneios_owned_cpu_set(struct oneios_owned_groups *g, unsigned pct);

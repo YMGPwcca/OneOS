@@ -197,6 +197,34 @@ static void happy_path(void)
     cleanup(&x);
 }
 
+static void latency_period_empty_only(void)
+{
+    struct fixture x; setup(&x);
+    CHECK(!oneios_owned_cpu_set(&x.g, 10));
+    CHECK(!oneios_owned_groups_prepare_ui_latency(&x.g));
+    CHECK(!expect_number(x.c, "cpu.cfs_period_us", 10000));
+    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 8000));
+    CHECK(!oneios_owned_cpu_set(&x.g, 25));
+    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 20000));
+    CHECK(!oneios_owned_cpu_set(&x.g, 100));
+    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 80000));
+    CHECK(!oneios_owned_groups_verify(&x.g, false));
+    CHECK(!expect_number(x.cp, "cpu.cfs_quota_us", -1));
+    CHECK(oneios_owned_groups_prepare_ui_latency(&x.g) != 0);
+    put(x.c, "cpu.cfs_period_us", "20000\n");
+    CHECK(oneios_owned_cpu_set(&x.g, 10) != 0 && x.g.fault);
+    cleanup(&x);
+
+    setup(&x);
+    CHECK(!oneios_owned_cpu_set(&x.g, 10));
+    put(x.c, "cgroup.procs", "123\n");
+    CHECK(oneios_owned_groups_prepare_ui_latency(&x.g) != 0 && x.g.fault);
+    CHECK(!expect_number(x.c, "cpu.cfs_period_us", 20000));
+    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 16000));
+    put(x.c, "cgroup.procs", "");
+    cleanup(&x);
+}
+
 static void timeout_is_latched(void)
 {
     struct fixture x; setup(&x);
@@ -359,6 +387,7 @@ int main(int argc,char **argv)
     creator_fresh_only();
     unexpected_freeze_latches();
     happy_path();
+    latency_period_empty_only();
     timeout_is_latched();
     foreign_write_and_drift();
     replacement_is_refused();

@@ -806,6 +806,33 @@ framework_edge_panel_supported() (
     printf 'EDGE_PANEL_SAMPLE brightness=%s actual_brightness=%s max_brightness=%s bl_power=%s wakefulness=%s\n' "$requested" "$actual" "$maximum" "$power" "$wake"
     echo "EDGE_PANEL_POWER=SUPPORTED_FOR_PINNED_HANDOFF"
 )
+# The stock trial must not inherit AOD/Doze's compositor policy. The
+# preflight may inspect a sleeping panel; this last stop-boundary gate
+# runs with system_server alive, before consuming the guest Data clone.
+# A single normal Android wake request is allowed. Never change refresh
+# settings, brightness, thermal sysfs, or wake repeatedly after stop.
+framework_edge_awake() (
+    [ "$(cat "$T/sys/class/backlight/panel0-backlight/bl_power" 2>/dev/null)" = 0 ] || return 1
+    dump=$(framework_edge_power_dump 2>/dev/null) || return 1
+    wake=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*mWakefulness=\([A-Za-z]*\)[[:space:]]*$/\1/p')
+    [ "$wake" = Awake ]
+)
+framework_edge_wake_before_stop() {
+    if framework_edge_awake; then
+        echo "EDGE_PANEL_AWAKE=ALREADY"
+        return 0
+    fi
+    timeout 3 input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || return 1
+    for attempt in 1 2; do
+        if framework_edge_awake; then
+            echo "EDGE_PANEL_AWAKE=OBSERVED_AFTER_WAKE"
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "EDGE_PANEL_AWAKE=REFUSED"
+    return 1
+}
 # END FRAMEWORK_EDGE_PANEL_GATE
 
 # BEGIN STOCK_PANEL_DEX_PIN
@@ -3204,6 +3231,12 @@ if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ] && [ "${FW_EDGE_SPILL:-default}"
     if ! framework_edge_panel_supported || ! framework_stock_panel_dex; then
         release_stop_lock
         echo "EDGE_PANEL_STOP_GATE=REFUSED; UNSUPPORTED_POWER_OR_DEX_PIN"
+        $SH "$SELF_RETURN" switch-panel-off
+        exit 4
+    fi
+    if ! framework_edge_wake_before_stop; then
+        release_stop_lock
+        echo "EDGE_PANEL_STOP_GATE=REFUSED; AWAKE_NOT_OBSERVED"
         $SH "$SELF_RETURN" switch-panel-off
         exit 4
     fi
