@@ -255,6 +255,9 @@ data class OneiosStatus(
     val ready: Boolean = false,
     val notReady: String? = null,
 ) {
+    /** Returning still owns the session. It is not evidence that One UI is restored. */
+    val sessionReturning: Boolean get() = sessionOpen && sessionState == "returning"
+
     data class Runtime(val version: String, val sessionAbi: String, val xnuhost: String, val imageFormats: String, val placeholder: Boolean = false)
 
     data class Image(val format: String, val version: String, val build: String, val bytes: Long?)

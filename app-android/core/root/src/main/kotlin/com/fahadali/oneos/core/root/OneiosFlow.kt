@@ -159,6 +159,7 @@ object OneiosFlow {
         val next = when {
             i.offered == false || !i.switchAllowed -> Next.NOT_THIS_PHONE
             i.running != null -> Next.WAIT
+            st?.sessionReturning == true -> Next.CHECK_AGAIN
             st?.sessionOpen == true -> Next.BACK_TO_ONE_UI
             st == null -> Next.CHECK_AGAIN
             phone.mark == Mark.FAILED -> Next.of(problem?.fix ?: OneiosFix.CHECK_AGAIN)

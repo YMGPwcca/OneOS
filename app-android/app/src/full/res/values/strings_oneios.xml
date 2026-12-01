@@ -226,4 +226,6 @@
     <string name="oneios_checks_share_all">Share all</string>
     <string name="oneios_checks_share_all_line">Every check\'s result and full output in one text</string>
     <string name="oneios_checks_copy_all">Copy all</string>
+    <string name="oneios_returning_title">Returning to One UI</string>
+    <string name="oneios_returning_line">Recovery is still in progress. Check again in a moment.</string>
 </resources>

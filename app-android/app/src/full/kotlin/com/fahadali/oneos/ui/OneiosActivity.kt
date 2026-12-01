@@ -215,7 +215,9 @@ class OneiosActivity : EdgeToEdgeActivity() {
 
         // The return: an open session's way back, and how the last one came back.
         val session = PrebootCards.section(column, getString(R.string.last_title))
-        if (st?.sessionOpen == true) {
+        if (st?.sessionReturning == true) {
+            PrebootCards.row(session, getString(R.string.oneios_returning_title), getString(R.string.oneios_returning_line))
+        } else if (st?.sessionOpen == true) {
             PrebootCards.row(session, getString(R.string.oneios_back), getString(R.string.oneios_back_line), chevron = true, enabled = idle) {
                 OneiosJob.backToOneUi(this)
             }
