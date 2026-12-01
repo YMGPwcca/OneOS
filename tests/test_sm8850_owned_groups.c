@@ -199,30 +199,52 @@ static void happy_path(void)
 
 static void latency_period_empty_only(void)
 {
-    struct fixture x; setup(&x);
-    CHECK(!oneios_owned_cpu_set(&x.g, 10));
-    CHECK(!oneios_owned_groups_prepare_ui_latency(&x.g));
-    CHECK(!expect_number(x.c, "cpu.cfs_period_us", 10000));
-    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 8000));
-    CHECK(!oneios_owned_cpu_set(&x.g, 25));
-    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 20000));
-    CHECK(!oneios_owned_cpu_set(&x.g, 100));
-    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 80000));
-    CHECK(!oneios_owned_groups_verify(&x.g, false));
-    CHECK(!expect_number(x.cp, "cpu.cfs_quota_us", -1));
-    CHECK(oneios_owned_groups_prepare_ui_latency(&x.g) != 0);
-    put(x.c, "cpu.cfs_period_us", "20000\n");
-    CHECK(oneios_owned_cpu_set(&x.g, 10) != 0 && x.g.fault);
-    cleanup(&x);
+    /* Use the real fresh-leaf creator, which provides the fixture's
+     * cgroup.procs and populated=0 nodes on both leaves. setup() below
+     * models an existing populated group and is not a startup fixture. */
+    char dir[] = "/tmp/oneios-owned-latency.XXXXXX";
+    CHECK(mkdtemp(dir));
+    int root = open(dir, DIR_FLAGS);
+    CHECK(root >= 0);
+    CHECK(!mkdirat(root, "cpu", 0700) && !mkdirat(root, "freezer", 0700));
+    int cp = openat(root, "cpu", DIR_FLAGS), fp = openat(root, "freezer", DIR_FLAGS);
+    CHECK(cp >= 0 && fp >= 0);
+    put(cp, "cpu.cfs_quota_us", "-1\n");
+    struct oneios_owned_groups g;
+    CHECK(!create_parents(&g, dup(cp), dup(fp), token, 10));
+    CHECK(!oneios_owned_groups_prepare_ui_latency(&g));
+    CHECK(!expect_number(g.cpu, "cpu.cfs_period_us", 10000));
+    CHECK(!expect_number(g.cpu, "cpu.cfs_quota_us", 8000));
+    CHECK(!oneios_owned_cpu_set(&g, 25));
+    CHECK(!expect_number(g.cpu, "cpu.cfs_quota_us", 20000));
+    CHECK(!oneios_owned_cpu_set(&g, 100));
+    CHECK(!expect_number(g.cpu, "cpu.cfs_quota_us", 80000));
+    CHECK(!oneios_owned_groups_verify(&g, false));
+    CHECK(!expect_number(cp, "cpu.cfs_quota_us", -1));
+    CHECK(oneios_owned_groups_prepare_ui_latency(&g) != 0);
+    put(g.cpu, "cpu.cfs_period_us", "20000\n");
+    CHECK(oneios_owned_cpu_set(&g, 10) != 0 && g.fault);
+    CHECK(!oneios_owned_groups_remove_empty(&g));
 
-    setup(&x);
-    CHECK(!oneios_owned_cpu_set(&x.g, 10));
-    put(x.c, "cgroup.procs", "123\n");
-    CHECK(oneios_owned_groups_prepare_ui_latency(&x.g) != 0 && x.g.fault);
-    CHECK(!expect_number(x.c, "cpu.cfs_period_us", 20000));
-    CHECK(!expect_number(x.c, "cpu.cfs_quota_us", 16000));
-    put(x.c, "cgroup.procs", "");
-    cleanup(&x);
+    /* CPU membership, freezer membership, missing CPU procs and missing
+     * freezer procs must each refuse without changing quota or period. */
+    for (unsigned which = 0; which < 4; which++) {
+        CHECK(!create_parents(&g, dup(cp), dup(fp), token, 10));
+        int fd = (which & 1) ? g.freezer : g.cpu;
+        if (which < 2) put(fd, "cgroup.procs", "123\n");
+        else CHECK(!unlinkat(fd, "cgroup.procs", 0));
+        CHECK(oneios_owned_groups_prepare_ui_latency(&g) != 0 && g.fault);
+        CHECK(!expect_number(g.cpu, "cpu.cfs_period_us", 20000));
+        CHECK(!expect_number(g.cpu, "cpu.cfs_quota_us", 16000));
+        CHECK(!expect_number(cp, "cpu.cfs_quota_us", -1));
+        put(fd, "cgroup.procs", "");
+        CHECK(!oneios_owned_groups_remove_empty(&g));
+    }
+    CHECK(!unlinkat(cp, "cpu.cfs_quota_us", 0));
+    close(cp); close(fp);
+    CHECK(!unlinkat(root, "cpu", AT_REMOVEDIR));
+    CHECK(!unlinkat(root, "freezer", AT_REMOVEDIR));
+    close(root); CHECK(!rmdir(dir));
 }
 
 static void timeout_is_latched(void)
