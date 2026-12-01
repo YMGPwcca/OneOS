@@ -1670,8 +1670,11 @@ case "$MODE" in
         # Explicit SOURCE+TARGET bypasses that lookup; the on-device
         # preflight uses the same two-operand syntax before any Framework stop.
         at "making entire staged /data read-only"
-        "$BB" mount -o remount,bind,ro /data /data ||
-            die_inner "could not remount staged /data read-only"
+        if ! "$BB" mount -o remount,bind,ro /data /data; then
+            at "busybox remount failed; trying staged-root mount syscall"
+            "/data/runtime/$R_XNUHOST" --ro-bind /data ||
+                die_inner "could not remount staged /data read-only"
+        fi
         # Actual negative write probes, not access(2)/test -w: host root
         # could otherwise appear writable even on a protected mount.
         at "checking staged root and control are read-only"
