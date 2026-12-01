@@ -271,6 +271,31 @@ static enum oneios_thermal_action stock_adjust(
         return ONEIOS_THERMAL_QUIESCE;
     }
     unsigned limit = sev < 0 ? c->groups->cpu_pct : budgets[sev];
+    /* Stock CPU target is 70C, not a fixed 40% duty cap. Reduce to
+     * minimum demand immediately at target or on a rapid approach.
+     * The forecast uses two real fresh samples, never a fabricated
+     * sensor reading. A false forecast can only reduce demand.
+     * 500ms lookahead, >=5C/s and >=60C; do not alter pause/resume
+     * or the independent severe/auxiliary thresholds. */
+    if (!c->paused && !next->paused) {
+        bool approaching = false;
+        if (c->last.seq && s->ms > c->last.ms &&
+            s->ms - c->last.ms <= ONEIOS_THERMAL_MAX_SAMPLE_AGE_MS &&
+            s->cpu_mc >= 60000 && s->cpu_mc > c->last.cpu_mc) {
+            uint64_t dt = s->ms - c->last.ms;
+            uint64_t rise = (uint64_t)(s->cpu_mc - c->last.cpu_mc);
+            approaching = dt >= 50 && rise * 1000 >= 5000 * dt &&
+                (uint64_t)s->cpu_mc + rise * 500 / dt >= 70000;
+        }
+        if (s->cpu_mc >= 70000 || approaching) {
+            if (c->groups->cpu_pct > 10)
+                fprintf(stderr, "STOCK_CPU_THROTTLE target_mc=70000 cpu_mc=%d previous_mc=%d predicted=%d quota_pct=10\n",
+                        s->cpu_mc, c->last.cpu_mc, (int)approaching);
+            limit = min_u(limit, 10);
+            next->cool_samples = 0;
+            next->last_change_ms = s->ms;
+        }
+    }
     if (next->cpu_pct > limit) {
         next->cpu_pct = limit;
         next->cool_samples = 0;
@@ -314,9 +339,25 @@ static enum oneios_thermal_result controller_tick(
     if (next.paused && !c->paused) {
         /* Stop submissions and drain first; freezing a worker required for
          * completion can deadlock the drain. ACK of CPU freeze is separate. */
-        if (!session_ok(c) || c->ops.gpu_quiesce(c->ctx, ONEIOS_THERMAL_ACK_MS) ||
-            !session_ok(c) || oneios_owned_freeze(c->groups, ONEIOS_THERMAL_ACK_MS))
+        int rc;
+        if (!session_ok(c)) {
+            fprintf(stderr, "THERMAL_PAUSE_FAULT stage=ownership_before_drain\n");
             return fault(c);
+        }
+        rc = c->ops.gpu_quiesce(c->ctx, ONEIOS_THERMAL_ACK_MS);
+        if (rc) {
+            fprintf(stderr, "THERMAL_PAUSE_FAULT stage=producer_drain rc=%d\n", rc);
+            return fault(c);
+        }
+        if (!session_ok(c)) {
+            fprintf(stderr, "THERMAL_PAUSE_FAULT stage=ownership_before_freeze\n");
+            return fault(c);
+        }
+        rc = oneios_owned_freeze(c->groups, ONEIOS_THERMAL_ACK_MS);
+        if (rc) {
+            fprintf(stderr, "THERMAL_PAUSE_FAULT stage=freezer rc=%d errno=%d\n", rc, errno);
+            return fault(c);
+        }
         c->paused = true;
     } else if (!next.paused && c->paused) {
         if (action != ONEIOS_THERMAL_RESUME_MINIMUM ||

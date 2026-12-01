@@ -290,6 +290,36 @@ static void stock_native_and_raw(void)
     CHECK(oneios_thermal_controller_tick(&x.c, NULL) == ONEIOS_THERMAL_FAULT_QUIESCED);
     CHECK(x.freq == 73);
 }
+static void stock_target_and_spike(void)
+{
+    struct fixture x; setup_stock(&x);
+    CHECK(stock_tick(&x, 1, 49000, 0) == ONEIOS_THERMAL_RUNNING);
+    clear_trace(&x);
+    CHECK(stock_tick(&x, 2, 65600, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+    CHECK(!strcmp(x.trace, "c"));
+    clear_trace(&x);
+    CHECK(stock_tick(&x, 3, 70000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(stock_tick(&x, 4, 79000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !x.used);
+    CHECK(stock_tick(&x, 5, 93800, 0) == ONEIOS_THERMAL_PAUSED);
+    CHECK(!strcmp(x.trace, "QF") && x.c.paused && !x.c.fault);
+    clear_trace(&x);
+    for (unsigned i=6; i<10; ++i)
+        CHECK(stock_tick(&x, i, 64000, 0) == ONEIOS_THERMAL_PAUSED);
+    CHECK(stock_tick(&x, 10, 64000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(!strcmp(x.trace, "TR") && !x.c.fault && x.g.cpu_pct == 10);
+    for (unsigned i=11; i<=60; ++i)
+        CHECK(stock_tick(&x, i, 44000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct > 40 && x.freq == 73);
+    setup_stock(&x);
+    CHECK(stock_tick(&x, 1, 70000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !strcmp(x.trace, "c"));
+    setup_stock(&x);
+    x.drain_failed = true;
+    CHECK(stock_tick(&x, 1, 93800, 0) == ONEIOS_THERMAL_FAULT_UNCONFIRMED);
+    CHECK(x.c.fault && x.g.cpu_pct == 10);
+}
 static void stock_identity_and_refusal(void)
 {
     struct fixture x; setup_stock(&x);
@@ -406,7 +436,7 @@ int main(int argc, char **argv)
     if (argc != 1) return 2;
     normal_and_hard(); pause_and_resume(); stale_duplicate_and_wrong_session();
     failure_paths(); refusal_and_missing();
-    stock_native_and_raw(); stock_identity_and_refusal();
+    stock_native_and_raw(); stock_target_and_spike(); stock_identity_and_refusal();
     printf("THERMAL_CONTROLLER=PASS checks=%u DEVICE_ACCESS=NONE\n", checks);
     return 0;
 }
