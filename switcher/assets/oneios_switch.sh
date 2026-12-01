@@ -1437,16 +1437,20 @@ case "$MODE" in
     --usb-watch)
         # The session's USB watcher, started once One UI's framework is stopped
         # (above, "USB AND ADB DURING A SESSION"); its lines go to control/usb.log.
-        # Every 3 s it reads the gadget and logs it when it changed; at most one
-        # repair every 21 s, in this order: adbd not running (ctl.start adbd); adb
-        # gone from sys.usb.config (One UI's value again); the UDC file empty while
-        # One UI had it bound (One UI's controller written); a cable in for 15 s
-        # with the UDC still "not attached", "attached" or "powered" (sys.usb.config
-        # none, then One UI's: init or the HAL binds it again; twice per plug-in at
-        # most, so a charger that never enumerates is left alone). Not with USB
+        # Every 3 s it reads the gadget and logs it when it changed. A cable that
+        # is not online (usb/online not 1, unreadable included) puts it offline at
+        # once: no repair at all while unplugged. Two cable=1 samples in a row bring
+        # it online again (a one-sample VBUS bounce does not, and does not reset the
+        # re-arm budget). Online, at most one repair every 21 s, in this order: adbd
+        # not running (ctl.start adbd); adb gone from sys.usb.config (One UI's value
+        # again); the UDC file empty while One UI had it bound (One UI's controller
+        # written); online for 15 s with the UDC still "not attached", "attached" or
+        # "powered" (sys.usb.config none, then One UI's: init or the HAL binds it
+        # again; twice per debounced plug-in at most, so a charger that never
+        # enumerates is left alone). Not with USB
         # debugging off at the switch. Ends on control/usb-watch.off, or when the
         # session is over. Not the way back: nothing of the return waits for it.
-        echo $$ > "$CTL/usb-watch.pid"
+        echo $ > "$CTL/usb-watch.pid"
         U="$CTL/base/usb"
         usay() { echo "$(date '+%F %T') usb: $*"; }
         [ "$(conf "$U" adb)" = 1 ] || { usay "One UI had USB debugging off at the switch (or no $U): nothing to keep"; exit 0; }
@@ -1464,15 +1468,28 @@ case "$MODE" in
         act() { [ "$REPAIR" = 1 ] || return 0; "$@"; }
         udc_put() { [ "$REPAIR" = 1 ] || return 0; echo "$1" 2>/dev/null > "$UDC_FILE"; }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
-        last=""; n=0; fix=-100; plug=0; tries=0; cable0=""
+        last=""; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
             case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
             now=$(usb_now)
             [ "$now" = "$last" ] || { usay "$now"; last=$now; }
             cable=$(usb_read "$T/sys/class/power_supply/usb/online")
-            if [ "$cable" = 1 ] && [ "$cable0" != 1 ]; then plug=$n; tries=0; fi
-            cable0=$cable
-            if [ $((n - fix)) -ge 7 ]; then
+            # Offline at once on anything but cable=1 (no adbd, config or UDC write while unplugged); online again
+            # only after two cable=1 samples in a row, so a VBUS bounce never resets the re-arm budget
+            # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
+            if [ "$cable" != 1 ]; then
+                [ "$offline" = 1 ] || usay "cable is '${cable:-unreadable}': offline immediately; USB repairs suspended"
+                offline=1; online_samples=0
+            elif [ "$offline" = 1 ]; then
+                online_samples=$((online_samples + 1))
+                if [ "$online_samples" -ge 2 ]; then
+                    offline=0; plug=$n; tries=0
+                    usay "cable=1 for two samples in a row: online after debounce; USB repairs may resume"
+                else
+                    usay "cable=1 once: still offline (1 of 2 samples)"
+                fi
+            fi
+            if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
                 cfg=$(getprop sys.usb.config)
                 b=$(usb_read "$UDC_FILE"); [ "$b" != none ] || b=""
                 if [ "$(getprop init.svc.adbd)" != running ]; then

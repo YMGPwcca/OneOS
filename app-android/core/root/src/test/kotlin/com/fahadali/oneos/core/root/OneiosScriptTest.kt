@@ -1524,7 +1524,7 @@ class OneiosScriptTest {
         usbOfOneUi(f)
         assertEquals(0, f.run("oneios_switch.sh", "--usb-save").exit)
         val w = f.start("oneios_switch.sh", "--usb-watch", log = "log/usb-watch")
-        await("the watcher's first line") { f.lines("log/usb-watch").any { it.contains("usb: state mtp,adb") } }
+        await("the watcher online after its debounce") { f.lines("log/usb-watch").any { it.contains("online after debounce") } }
         f.file("config/usb_gadget/g1/UDC").writeText("")
         await("the UDC written back") { f.file("config/usb_gadget/g1/UDC").readText().trim() == UDC }
         f.file("props").appendText("sys.usb.config=mtp\n")
@@ -1532,6 +1532,68 @@ class OneiosScriptTest {
         File(f.control, "state").writeText("returning\n")
         assertTrue(f.lines("log/usb-watch").toString(), w.waitFor(30, TimeUnit.SECONDS))
         assertTrue(f.lines("log/usb-watch").toString(), f.lines("log/usb-watch").any { it.contains("the session is over: the watcher ends") })
+    }
+
+    /**
+     * Unplugged, the watcher is offline at once and writes nothing (no adbd, config or UDC repair), however long the
+     * cable stays out; a one-sample VBUS bounce keeps it offline; two cable=1 samples in a row bring the repairs back;
+     * it ends for the return while unplugged (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4). Every sample
+     * the test counts is one the watcher logged (the gadget's state line changes), so no wall-clock wait decides it.
+     */
+    @Test
+    fun theUsbWatcherStaysOfflineWhileUnpluggedAndDebouncesAReconnect() = each { f ->
+        f.phone(scale = 10)
+        usbOfOneUi(f)
+        assertEquals(0, f.run("oneios_switch.sh", "--usb-save").exit)
+        val log = "log/usb-offline"
+        fun lines() = f.lines(log)
+        fun put(path: String, value: String) {
+            val dst = f.file(path)
+            val tmp = File(dst.parentFile, ".${dst.name}.new"); tmp.writeText("$value\n"); assertTrue(tmp.renameTo(dst))
+        }
+        val cable = "sys/class/power_supply/usb/online"
+        var tick = 0
+        // One more sample of the watcher: a changed UDC state it logs on its next pass. The line it logs.
+        fun sample(): String {
+            val s = "s${++tick}"
+            put("sys/class/udc/$UDC/state", s)
+            await("sample $s") { lines().any { it.contains("UDC $UDC $s;") } }
+            return lines().last { it.contains("UDC $UDC $s;") }
+        }
+        val w = f.start("oneios_switch.sh", "--usb-watch", log = log)
+        await("online after the first debounce") { lines().any { it.contains("online after debounce") } }
+        put(cable, "0")
+        await("offline at once") { lines().any { it.contains("cable is '0': offline immediately; USB repairs suspended") } }
+        val writes = f.setprops
+        put("config/usb_gadget/g1/UDC", "")
+        f.file("props").appendText("sys.usb.config=mtp\n")
+        // More samples offline than the 7 between two repairs: online, each of them would have repaired.
+        repeat(9) { sample() }
+        assertEquals(lines().toString(), writes, f.setprops)
+        assertEquals("", f.file("config/usb_gadget/g1/UDC").readText().trim())
+
+        // A bounce: one cable=1 sample, then the cable out again. Still offline, nothing written.
+        put(cable, "1")
+        await("one cable=1 sample") { lines().any { it.contains("cable=1 once: still offline (1 of 2 samples)") } }
+        put(cable, "0")
+        val after = sample()
+        assertTrue(after, after.endsWith("cable 0"))
+        repeat(2) { sample() }
+        assertEquals(lines().toString(), 1, lines().count { it.contains("online after debounce") })
+        assertEquals(lines().toString(), writes, f.setprops)
+
+        // Plugged in for good: online after two samples, then the repairs in their order.
+        put(cable, "1")
+        await("online after the second debounce") { lines().count { it.contains("online after debounce") } >= 2 }
+        await("adb on the gadget again") { "sys.usb.config mtp,adb" in f.setprops }
+        await("the UDC written back") { f.file("config/usb_gadget/g1/UDC").readText().trim() == UDC }
+
+        // Out again, and the return: the watcher ends without a USB write.
+        put(cable, "0")
+        await("offline again") { lines().count { it.contains("offline immediately") } >= 2 }
+        File(f.control, "state").writeText("returning\n")
+        assertTrue(lines().toString(), w.waitFor(30, TimeUnit.SECONDS))
+        assertTrue(lines().toString(), lines().any { it.contains("the session is over: the watcher ends") })
     }
 
     /** Where the composer's restart does not take surfaceflinger with it, surfaceflinger is restarted by name. */
