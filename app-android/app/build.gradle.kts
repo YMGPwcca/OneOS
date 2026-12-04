@@ -162,7 +162,9 @@ val sessionScripts: Map<String, File> = linkedMapOf(
     // 0.4.66: One UI 8.5's table, staged as host_installd.txt for SDK 36 (Android 16) images.
     "host_installd_a16.txt" to File(repoRoot, "switcher/patches/host_installd_a16.txt"),
 )
-val switcherNotShipped = setOf("oneos_tunnel.sh", "7zz")
+// SM8850 thermal workers are staged by the experimental CLI lane.
+// They are not admitted into the default APK session contract.
+val switcherNotShipped = setOf("oneos_tunnel.sh", "7zz", "oneios_sm8850_thermal_cap.sh", "oneios_sm8850_thermal_takeover_guard.sh")
 // The iOS 27 (OneiOS) session scripts (docs/oneios.md): shipped as assets/oneios/<name>, pinned in
 // BuildConfig, and staged by their own root script (src/full/assets/root/oneios_root.sh) into their
 // own stage. They are not part of any package set, so they stay out of scripts.sha256.

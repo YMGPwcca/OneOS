@@ -86,12 +86,22 @@ class PackagesTest {
         // The iOS 27 (OneiOS) session scripts are staged in their own stage by their own root
         // script (OneiosRoot), not with a package set.
         val oneios = OneiosRoot.SESSION_SCRIPTS.toSet()
-        assertEquals(setOf("oneios_switch.sh", "oneios_return.sh"), names.filter { it.startsWith("oneios") }.toSet())
-        assertEquals(oneios, names.filter { it.startsWith("oneios") }.toSet())
-        assertEquals((names - setOf("oneos_tunnel.sh", "7zz") - oneios) + generated, shipped.toSet())
+        val excluded = setOf("oneos_tunnel.sh", "7zz", "oneios_sm8850_thermal_cap.sh", "oneios_sm8850_thermal_takeover_guard.sh")
+        val experimental = excluded.filter {
+            it.startsWith("oneios")
+        }.toSet()
+
+        assertEquals(setOf("oneios_switch.sh", "oneios_return.sh"), oneios)
+        assertTrue(experimental.all { it in names })
+        assertTrue(oneios.intersect(excluded).isEmpty())
+        assertTrue(shipped.toSet().intersect(excluded).isEmpty())
+
+        assertEquals(oneios + experimental,
+            names.filter { it.startsWith("oneios") }.toSet())
+        assertEquals((names - excluded - oneios) + generated, shipped.toSet())
         val build = File(Shipped.appAssets, "../../../build.gradle.kts").readText()
         for (n in oneios) assertTrue("app/build.gradle.kts does not ship $n", build.contains("\"$n\" to File(repoRoot, \"switcher/assets/$n\")"))
         for (n in shipped) assertTrue("app/build.gradle.kts does not ship $n", build.contains("\"$n\" to File(repoRoot, \"switcher/assets/$n\")"))
-        assertTrue(build.contains("val switcherNotShipped = setOf(\"oneos_tunnel.sh\", \"7zz\")"))
+        assertTrue(build.contains("val switcherNotShipped = setOf(\"oneos_tunnel.sh\", \"7zz\", \"oneios_sm8850_thermal_cap.sh\", \"oneios_sm8850_thermal_takeover_guard.sh\")"))
     }
 }
