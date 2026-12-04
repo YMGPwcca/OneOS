@@ -1715,7 +1715,7 @@ case "$MODE" in
         CG=/sys/fs/cgroup/oneios_session
         if [ "$STOCK_INNER" = 1 ]; then
             echo "oneios inner: held-launch private leaves retained; no legacy migration"
-        elif [ -f /sys/fs/cgroup/cgroup.controllers ] && mkdir -p "$CG" 2>/dev/null && echo $ > "$CG/cgroup.procs" 2>/dev/null; then
+        elif [ -f /sys/fs/cgroup/cgroup.controllers ] && mkdir -p "$CG" 2>/dev/null && echo $$ > "$CG/cgroup.procs" 2>/dev/null; then
             echo "oneios inner: cgroup $CG"
         else
             echo "oneios inner: no cgroup of its own ($CG); the return ends the session by its mount namespace"
