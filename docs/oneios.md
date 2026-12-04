@@ -27,11 +27,26 @@
 | Interface | Eligibility | Effect |
 | :--- | :--- | :--- |
 | **Ordinary OneOS app** | iOS on SM8850: **BLOCKED** by app model/UI/job policy | No new iOS switch entry granted by this research milestone |
-| **Root-only lab command** | Exact firmware/SoC, trusted stage, previously recorded smoke evidence and explicit 600-second legacy-watchdog risk acknowledgment | Can stop Framework and launch the guest for a bounded experiment; not a consumer workflow |
+| **Root-only lab command** | Only separately admitted stock qualification profiles, exact stage and device checks, and the required explicit acknowledgement | Bounded research only; host CI grants no permission for a live session |
 
 Experimental enablement **does not loosen** the app allowlist. Likewise, the app's system cards, patch manager and Android-guest compatibility tables are not claims that this iOS image is supported.
 
-## How the root-only session works
+## Current admission contract
+
+The historical hybrid/fixed-frequency full-run policy has been retired.
+The old 600-second full-run acknowledgement does not authorize another
+session.
+
+The current source contains separate fixed 180-second stock startup
+and stock UI qualification profiles. Startup-only qualification does
+not authorize CPU0 or a full guest run. The stock UI path additionally
+requires the matching qualified startup artifact and boot manifest.
+
+The normal OneOS app remains blocked for iOS on SM8850. The local CI
+result below is not a new admission receipt, and no live operation
+is authorized by this document.
+
+## Historical root-only session — observed configuration
 
 ```text
 One UI running
@@ -51,7 +66,7 @@ Mandatory reboot-return on deadline or earlier failure
     └── New Android boot (observed); unassisted cause not yet certified
 ```
 
-**Guest runtime profile:** 8 vCPUs, 4 GiB guest memory, GPU auto, SHM display at requested 1080×2340/60 Hz, touch-exclusive bench configuration with `bridges=0`, and a 600-second device-side deadline. The GPU-auto choice can fall back to 2D in a different session even though KGSL activity was captured previously.
+**Historical guest runtime profile (not current admission):** 8 vCPUs, 4 GiB guest memory, GPU auto, SHM display at requested 1080×2340/60 Hz, touch-exclusive bench configuration with `bridges=0`, and a 600-second device-side deadline. The GPU-auto choice can fall back to 2D in a different session even though KGSL activity was captured previously.
 
 ### Files and roles
 
@@ -72,7 +87,7 @@ Mandatory reboot-return on deadline or earlier failure
 - **Trust:** iOS firmware, kexts and image assets are locally sourced, hash-verified and not distributed through OneOS.
 
 > [!WARNING]
-> Do not trigger a new 600-second takeover while the phone is hot, bypass watchdog preflight, enable all hardware bridges merely to turn on thermistors, or classify `EXIT=4` after ephemeral-root loss as failure of the already observed guest boot.
+> Do not retry the retired 600-second full-run policy, bypass watchdog preflight, enable all hardware bridges merely to turn on thermistors, or classify `EXIT=4` after ephemeral-root loss as failure of the already observed guest boot.
 
 ## Engineering priorities
 
@@ -89,3 +104,60 @@ Mandatory reboot-return on deadline or earlier failure
 For acceptance criteria rather than another live run, use the companion OneiOS [thermal-guard design](https://github.com/YMGPwcca/OneiOS/blob/feat/oneios-sm8850-m3q/docs/SM8850_THERMAL_GUARD.md), [recovery evidence matrix](https://github.com/YMGPwcca/OneiOS/blob/feat/oneios-sm8850-m3q/docs/SM8850_RECOVERY_ACCEPTANCE.md), and [performance baseline](https://github.com/YMGPwcca/OneiOS/blob/feat/oneios-sm8850-m3q/docs/SM8850_PERFORMANCE_BASELINE.md). These are proposed engineering gates, **not new physical test results**.
 
 Historical details remain accessible in Git history; they are not the current SM8850 switching contract.
+
+
+## Upstream stabilization — host qualification, 2026-12-02
+
+The OneOS port at base `7ab551c0734b016692a59e60ff4d57102da2c9bb`,
+with subsequent local stabilization changes, passed integration with
+OneiOS base `9086cd2c45070286dc85e33650b8bef0e04f55d6` and its local
+stabilization changes.
+
+- Final local CI: all 13 lanes passed.
+- Model: 342/342 passed.
+- Safety: five passed, one skipped.
+- Root: 326 passed, two skipped.
+- Total: 673 passed, zero failures, three skipped.
+- Real C runtime package import and host tool protocol passed.
+- Activation journal crash and command contention fixtures passed.
+- Shmem readback mismatch failsafe passed under sh, dash and mksh.
+- Recovery dry-run: 76/76 passed, with evidence hashes reverified.
+- Guest manager and Full Debug APK builds passed.
+- Debug APK signatures and staging integrity passed:
+  14 manifests and 403 payloads.
+
+The activation journal changes serialize individual staging operations
+in the tested WSL environment. Whole-import ownership, Android-specific
+flock behaviour, launcher/session races, directory recreation and
+power-loss durability remain separate qualification requirements.
+
+This result does not certify physical watchdog handoff, unassisted
+return, a fresh SM8850 iOS boot or sustained interactive performance.
+The historical physical evidence above has not been replaced by a new
+device result.
+
+
+### Post-CI activation integrity correction
+
+Pre-commit review identified that an interrupted image activation
+can stop preflight before runtime hashing, while the app inferred
+that the runtime had passed verification.
+
+The app now reports the runtime as not checked in that case.
+The regression reproduced the original failure and passed after
+the correction.
+
+The subsequent OneOS test run passed 674 of 677 tests, with zero
+failures and three skipped. The Full Debug APK was rebuilt, signed
+with the debug certificate, and passed staging integrity checks.
+
+The host tool was rebuilt from the reviewed source and copied out
+of Cargo's mutable target directory. Its real protocol integration
+test passed. Host tool SHA-256: `6d445fe5afcfa30a0c91d4d0b5fce8afaaf406a13f2efe43a542069b4f32d377`.
+
+The original 13-lane integration remains the pre-correction baseline.
+No switch, return, journal, CPU, thermal or runtime implementation
+was changed by this correction. Recovery evidence hashes remain
+unchanged.
+
+Local evidence: `out/integration/activation-ui-resume-20261204T133701Z-241/`.

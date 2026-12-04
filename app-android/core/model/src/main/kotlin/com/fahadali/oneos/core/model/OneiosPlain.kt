@@ -264,6 +264,39 @@ object OneiosPlain {
             "experimental tick" in p || "tick the box" in p -> m(
                 "Tick both boxes first", "Read how to get back to One UI, tick both boxes, then switch.", OneiosFix.NONE, OneiosPart.SWITCH, Level.WARN,
             )
+            // An incomplete activation must be recovered by a new import.
+            p.startsWith("runtime activation interrupted") -> m(
+                "Runtime import interrupted",
+                "Import the runtime again before switching to iOS.",
+                OneiosFix.IMPORT_RUNTIME, OneiosPart.RUNTIME,
+            )
+            p.startsWith("image activation interrupted") -> m(
+                "Image import interrupted",
+                "Import the image set again before switching to iOS.",
+                OneiosFix.IMPORT_IMAGE, OneiosPart.IMAGE,
+            )
+            "activation interrupted" in p -> m(
+                "Import interrupted",
+                "Import the interrupted package again before switching.",
+                again, part,
+            )
+
+            "another staging operation is running" in p -> m(
+                "Another import is running",
+                "Wait for the other operation to finish, then try again.",
+                OneiosFix.CHECK_AGAIN, OneiosPart.OTHER,
+            )
+            "staging lock unavailable" in p -> m(
+                "Staging lock unavailable",
+                "Update your root tools, then check again.",
+                OneiosFix.CHECK_AGAIN, OneiosPart.OTHER,
+            )
+            "staging directory changed while locking" in p -> m(
+                "The staging folder changed",
+                "Check again before importing or switching.",
+                OneiosFix.CHECK_AGAIN, OneiosPart.OTHER,
+            )
+
             // The stage itself: a link, another owner, not a folder.
             " is a link" in p || " is a symlink" in p || "is not a folder" in p || "is missing or not root's" in p || "is not root's or is writable by others" in p ||
                 "is mounted in the stage" in p -> m(

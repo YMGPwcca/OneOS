@@ -93,6 +93,21 @@ class OneiosFlowTest {
     }
 
     @Test
+    fun interruptedActivationNamesThePackageToImportAgain() {
+        val runtime = OneiosPlain.refused(
+            "runtime activation interrupted: import it again before switching"
+        )
+        assertEquals(OneiosPart.RUNTIME, runtime.part)
+        assertEquals(OneiosFix.IMPORT_RUNTIME, runtime.fix)
+
+        val image = OneiosPlain.refused(
+            "image activation interrupted: import it again before switching"
+        )
+        assertEquals(OneiosPart.IMAGE, image.part)
+        assertEquals(OneiosFix.IMPORT_IMAGE, image.fix)
+    }
+
+    @Test
     fun thePreflightsRefusalsComeInTheOrderTheChecksAssume() {
         // What OneiosFlow.check reads from a refusal rests on this order: this phone and root, then
         // stage_checks (the runtime's lines, then the image set's), then the phone's state.
@@ -167,6 +182,36 @@ class OneiosFlowTest {
         assertEquals("Version 0.1.6 · 12 files, 12 MB · every file checked", v.runtimeLine)
         // The app's record of another version is not shown.
         assertEquals("Version 0.1.6 · every file checked", flow(st, runtimeRecord = record.copy(version = "0.1.5")).runtimeLine)
+    }
+
+    @Test
+    fun anInterruptedActivationDoesNotCertifyUncheckedPackages() {
+        val imageInterrupted = flow(status(
+            "stage present", runtime, image,
+            "session none never", "outcome none",
+            "ready 0 image activation interrupted: import it again before switching",
+        ))
+
+        assertEquals(
+            "runtime was not hashed before the image activation refusal",
+            OneiosFlow.Check.NOT_CHECKED,
+            imageInterrupted.runtime,
+        )
+        assertEquals(OneiosFlow.Check.FAILED, imageInterrupted.image)
+        assertEquals(OneiosFlow.Next.IMPORT_IMAGE, imageInterrupted.next)
+        assertTrue(imageInterrupted.runtimeLine!!.contains("not checked yet"))
+        assertFalse(imageInterrupted.ready)
+
+        val runtimeInterrupted = flow(status(
+            "stage present", runtime, image,
+            "session none never", "outcome none",
+            "ready 0 runtime activation interrupted: import it again before switching",
+        ))
+
+        assertEquals(OneiosFlow.Check.FAILED, runtimeInterrupted.runtime)
+        assertEquals(OneiosFlow.Check.NOT_CHECKED, runtimeInterrupted.image)
+        assertEquals(OneiosFlow.Next.IMPORT_RUNTIME, runtimeInterrupted.next)
+        assertFalse(runtimeInterrupted.ready)
     }
 
     @Test

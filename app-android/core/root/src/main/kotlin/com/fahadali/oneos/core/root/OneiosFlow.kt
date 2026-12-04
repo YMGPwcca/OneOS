@@ -191,7 +191,7 @@ object OneiosFlow {
     /**
      * What root's preflight says of a package: it checks this phone and root, then the runtime, then
      * the image set, then the rest, and stops at the first refusal; so a refusal of a later part
-     * means this one passed.
+     * means this one passed, except for an activation journal refusal before those checks.
      */
     fun check(status: OneiosStatus?, staged: Boolean, refusal: OneiosMessage?, part: OneiosPart): Check = when {
         status == null -> Check.NOT_CHECKED
@@ -199,6 +199,10 @@ object OneiosFlow {
         status.ready -> Check.PASSED
         refusal == null -> Check.NOT_CHECKED
         refusal.part == part -> Check.FAILED
+        // Both activation journals are checked before any runtime hashes.
+        // An interrupted image activation does not certify the runtime.
+        part == OneiosPart.RUNTIME && refusal.part == OneiosPart.IMAGE &&
+            refusal.detail.startsWith("image activation interrupted:", ignoreCase = true) -> Check.NOT_CHECKED
         refusal.part != OneiosPart.OTHER && refusal.part.ordinal > part.ordinal -> Check.PASSED
         else -> Check.NOT_CHECKED
     }

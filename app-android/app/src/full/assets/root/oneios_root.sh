@@ -126,6 +126,34 @@ session_open() {
 stage_ok() {
     [ -d "$STAGE" ] && mine "$STAGE" || refuse "$STAGE is missing or not root's"
 }
+
+# Serialize staging mutations and activation journal recovery.
+# Lock the stage directory inode, not a replaceable lock file.
+# FD 0 duplication preserves the lock across Android mksh.
+stage_lock() {
+    stage_ok
+
+    command -v flock >/dev/null 2>&1 ||
+        refuse "staging lock unavailable"
+
+    exec 7<"$STAGE" ||
+        die "could not open staging lock"
+
+    flock -n 0 0<&7 ||
+        refuse "another staging operation is running"
+
+    lock_inode=$(stat -L -c '%d:%i' "/proc/$$/fd/7" 2>/dev/null) ||
+        die "could not identify staging lock"
+
+    stage_inode=$(stat -c '%d:%i' "$STAGE" 2>/dev/null) ||
+        die "could not identify stage"
+
+    [ "$lock_inode" = "$stage_inode" ] ||
+        refuse "staging directory changed while locking"
+
+    stage_ok
+}
+
 kind_ok() { case "$1" in runtime|image) ;; *) usage "kind '$1' is not runtime or image" ;; esac; }
 manifest_name() { case "$1" in runtime) echo runtime.json ;; image) echo manifest.json ;; esac; }
 
@@ -196,8 +224,10 @@ stage_recover() { # kind (validated by caller)
         [ -n "$T" ] || sync
     fi
     # Remove the journal name atomically, before deleting any backup data.
-    garbage="$j.done-$"
-    mv "$j" "$garbage" || die "could not retire activation journal"
+    garbage=$(mktemp -d "$j.done-XXXXXX") ||
+        die "could not reserve activation retirement directory"
+    mv "$j" "$garbage/journal" ||
+        die "could not retire activation journal"
     [ -n "$T" ] || sync
     rm -rf "$garbage" || die "could not clear activation journal"
 }
@@ -237,7 +267,7 @@ stage_activate() { # kind
 do_begin() {
     [ $# -eq 1 ] || usage "begin <runtime|image>"
     kind_ok "$1"
-    stage_ok
+    stage_lock
     session_open && refuse "an iOS session is running: return to One UI first"
     stage_recover "$1"
     n="$STAGE/$1.new"
@@ -290,7 +320,7 @@ do_receive() {
     # Not the shell's own comparison: Android's sh (mksh) counts in 32 bits,
     # and a limit of 16 GiB read as 0 there, so every file was "too large".
     awk -v b="$bytes" -v m="$RECEIVE_MAX" 'BEGIN { exit !(b + 0 <= m + 0) }' || refuse "$path is too large"
-    stage_ok
+    stage_lock
     session_open && refuse "an iOS session is running: return to One UI first"
     n="$STAGE/$kind.new"
     [ -d "$n" ] && mine "$n" || refuse "no $kind is being staged: begin first"
@@ -328,7 +358,7 @@ do_script() {
     esac
     is_dec "$2" && [ "$2" -ge 1 ] && [ "$2" -le $SCRIPT_MAX ] || usage "script: size '$2'"
     is_hex64 "$3" || usage "script: SHA-256"
-    stage_ok
+    stage_lock
     session_open && refuse "an iOS session is running: return to One UI first"
     [ -d "${to%/*}" ] && mine "${to%/*}" || refuse "${to%/*} is missing or not root's"
     [ ! -L "$to" ] || refuse "$to is a link"
@@ -355,7 +385,7 @@ do_finish() {
     fi
     is_dec "$files" && [ "$files" -ge 2 ] || usage "finish: file count '$files'"
     is_word "$version" || usage "finish: version '$version'"
-    stage_ok
+    stage_lock
     session_open && refuse "an iOS session is running: return to One UI first"
     n="$STAGE/$kind.new"
     sums="$STAGE/$kind.new.sha256"
@@ -444,7 +474,7 @@ do_return() {
 do_remove() {
     [ $# -eq 0 ] || usage "remove"
     [ -e "$STAGE" ] || [ -L "$STAGE" ] || { say "@@OK remove nothing"; return; }
-    stage_ok
+    stage_lock
     session_open && refuse "an iOS session is running: return to One UI first"
     for m in "$T/proc/1/mountinfo" "$T/proc/self/mountinfo"; do
         [ -r "$m" ] || refuse "could not read $m"
