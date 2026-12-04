@@ -484,6 +484,21 @@ class OneiosScriptTest {
         f.scripts()
         assertOk(f.image())
         val old = File(f.stage, "runtime.conf").readText()
+        // A process killed after retiring its journal may
+        // have left a directory from an older activation.
+        val stale = File(f.stage, "runtime.activate.done-\$").apply { mkdir() }
+        val staleBackup = File(stale, "runtime.activate").apply { mkdir() }
+        val sentinel = File(staleBackup, "sentinel").apply {
+            writeText("previous retirement")
+        }
+
+        val oldFiles = listOf(
+            "runtime/bin/xnuhost",
+            "runtime.sha256",
+            "runtime.ids",
+            "runtime.conf",
+        ).associateWith { File(f.stage, it).readBytes() }
+
         val j = File(f.stage, "runtime.activate").apply { mkdir() }
         File(j, "prepared").createNewFile()
         for (name in listOf("runtime", "runtime.sha256", "runtime.ids", "runtime.conf")) {
@@ -496,6 +511,19 @@ class OneiosScriptTest {
         assertOk(f.verb(OneiosRoot.Verb.BEGIN, listOf("runtime")))
         assertEquals(old, File(f.stage, "runtime.conf").readText())
         assertFalse(j.exists())
+
+        for ((name, bytes) in oldFiles) {
+            assertTrue(name, File(f.stage, name).readBytes().contentEquals(bytes))
+        }
+
+        assertEquals("previous retirement", sentinel.readText())
+        assertEquals(
+            setOf(stale.name),
+            f.stage.listFiles()!!.filter {
+                it.name.startsWith("runtime.activate.done-")
+            }.map { it.name }.toSet(),
+        )
+
         assertTrue(f.verb(OneiosRoot.Verb.STATUS).status.ready)
     }
 
@@ -625,6 +653,52 @@ class OneiosScriptTest {
     // --- The session scripts' guards, on their text --------------------------------
 
     private fun code(f: File): List<String> = f.readLines().filterNot { it.trimStart().startsWith("#") }
+
+    private fun assertStagedRootReadOnly(inner: String) {
+        val islands = inner.indexOf("for d in data session; do")
+        val bind = inner.indexOf(
+            "mount --bind \"/data/\$d\" \"/data/\$d\""
+        )
+        val ro = inner.indexOf(
+            "mount -o remount,bind,ro /data /data"
+        )
+        val fallback = inner.indexOf(
+            "\"/data/runtime/\$R_XNUHOST\" --ro-bind /data"
+        )
+        val rootProbe = inner.indexOf(
+            "if true 2>/dev/null > /data/.oneios-stage-write-check; then"
+        )
+        val controlProbe = inner.indexOf(
+            "if true 2>/dev/null > /data/control/.w; then"
+        )
+        val writableProbe = inner.indexOf(
+            "for check in /data/data /data/session/tmp; do"
+        )
+        val pid = inner.indexOf(
+            "echo \$\$ > /data/session/xnuhost.pid"
+        )
+
+        assertTrue("writable islands before read-only root",
+            islands >= 0 && bind > islands && ro > bind)
+        assertTrue("read-only mount syscall fallback",
+            fallback > ro)
+        assertTrue("root and control checked before guest PID",
+            rootProbe > fallback &&
+                controlProbe > rootProbe &&
+                writableProbe > controlProbe &&
+                pid > writableProbe)
+
+        assertTrue(inner.contains(
+            "die_inner \"the staged /data root is writable in the session namespace\""
+        ))
+        assertTrue(inner.contains(
+            "die_inner \"the way back's control folder is writable in the session's namespace\""
+        ))
+        assertTrue(inner.contains(
+            "die_inner \"guest writable island is read-only: \$check\""
+        ))
+    }
+
 
     /** An iOS session never changes SELinux, a persist property, or anything of One UI's lock screen and keys. */
     @Test
@@ -1069,14 +1143,78 @@ class OneiosScriptTest {
     }
 
     @Test
-    fun normalReturnFailsSafeWhenShmemReadbackDoesNotMatch() = failsafe("shmem_enabled") { f ->
+    fun normalReturnFailsSafeWhenShmemReadbackDoesNotMatch() = each { f ->
+        f.phone()
+
         val node = shmemNode(f, "advise")
-        File(f.control, "base/shmem_enabled").writeText("never\n")
-        // The fake node accepts the write, but the driver still reports its old value.
-        f.file("bin/cat").apply {
-            writeText("#!/bin/sh\nif [ \"\$1\" = '${node.path}' ]; then echo 'always within_size [advise] never deny force'; else exec /bin/cat \"\$@\"; fi\n")
+        val baseline = File(f.control, "base/shmem_enabled").apply {
+            writeText("never\n")
+        }
+
+        // Model a driver accepting the write but reporting the old mode.
+        // Record the underlying fake node before each simulated readback.
+        val mock = f.file("bin/cat").apply {
+            writeText(
+                """
+                #!/bin/sh
+                if [ "${'$'}1" = '${node.path}' ]; then
+                    /bin/cat "${'$'}1" >> "${'$'}ONEIOS_TEST_ROOT/log/shmem-readback"
+                    printf '%s\n' 'always within_size [advise] never deny force'
+                else
+                    exec /bin/cat "${'$'}@"
+                fi
+                """.trimIndent() + "\n"
+            )
             assertTrue(setExecutable(true))
         }
+
+        // mksh has a cat builtin and can bypass a PATH-only executable mock.
+        // Override it explicitly in this temporary staged test copy only.
+        // The repository's production return script remains untouched.
+        val staged = File(f.stage, "oneios_return.sh")
+        val original = staged.readText()
+        val marker = "shmem_mode() {"
+
+        assertTrue(original.contains(marker))
+        assertEquals(
+            original.indexOf(marker),
+            original.lastIndexOf(marker),
+        )
+
+        staged.writeText(
+            original.replaceFirst(
+                marker,
+                "cat() { '${mock.path}' \"${'$'}@\"; }\n\n" + marker,
+            )
+        )
+
+        val r = f.returns()
+
+        assertEquals(r.text, 1, r.exit)
+
+        assertTrue(
+            r.text,
+            r.text.contains(
+                "shmem_enabled readback is 'advise', expected never"
+            ),
+        )
+
+        // Confirm both reads really used the mock, and the write happened.
+        assertEquals(
+            listOf("advise", "never"),
+            f.lines("log/shmem-readback"),
+        )
+
+        assertEquals("never\n", node.readText())
+
+        // Failed restoration must retain the original recovery baseline.
+        assertTrue(baseline.isFile)
+        assertEquals("never\n", baseline.readText())
+
+        // Gates B/C must not restart One UI's framework after Gate A fails.
+        f.assertFailsafe("shmem_enabled readback")
+
+        println("SHMEM_MOCK=PASS shell=${f.sh} reads=advise,never")
     }
 
     @Test
@@ -1160,8 +1298,8 @@ class OneiosScriptTest {
         assertTrue(f.returnLog, f.returnLog.contains("watcher: xnuhost $XNUHOST ended"))
         f.assertInPlace()
         // In xnuhost's namespace that folder, and the scripts, are read-only.
-        val inner = code(switchScript).joinToString("\n").let { it.substring(it.indexOf("    --inner)"), it.indexOf("    --stop-loop)")) }
-        assertTrue(inner.contains("for d in runtime image control bin oneios_switch.sh oneios_return.sh; do"))
+        val inner = code(switchScript).joinToString("\n").let { it.substring(it.indexOf("    --inner|--stock-inner)"), it.indexOf("    --stop-loop)")) }
+        assertStagedRootReadOnly(inner)
         assertTrue(inner.contains("the way back's control folder is writable in the session's namespace"))
     }
 
@@ -2048,7 +2186,13 @@ class OneiosScriptTest {
         }
         // The wakelock, and the check that all of it runs, come before the stop; a way back that is not armed stops nothing.
         assertTrue(session.indexOf("echo oneios_session > /sys/power/wake_lock") in 0 until stop)
-        val notArmed = session.indexOf("if [ -n \"\$armed\" ]; then")
+        val finalRefusal = session.indexOf(
+            "echo \"!!! The way back to One UI could not be armed"
+        )
+        assertTrue("final recovery refusal exists", finalRefusal >= 0)
+        val notArmed = session.lastIndexOf(
+            "if [ -n \"\$armed\" ]; then", finalRefusal
+        )
         assertTrue(notArmed in 0 until stop && session.indexOf("exit 4", notArmed) in notArmed until stop)
         for (check in listOf("the watcher is not running", "key readers started", "is not running", "the wakelock oneios_session is not held")) {
             assertTrue(check, session.indexOf(check) in 0 until notArmed)
@@ -2059,7 +2203,7 @@ class OneiosScriptTest {
         assertTrue(out.contains("\"\$T/sys/fs/cgroup/cgroup.procs\"") && out.contains("echo -1000"))
         val watch = sw.substring(sw.indexOf("    --watch)"), sw.indexOf("    session|--check) ;;"))
         assertTrue(watch.contains("out_of_the_way") && watch.contains("awake") && watch.contains("hard_reboot oneios-watcher-failsafe"))
-        val inner = sw.substring(sw.indexOf("    --inner)"), sw.indexOf("    --stop-loop)"))
+        val inner = sw.substring(sw.indexOf("    --inner|--stock-inner)"), sw.indexOf("    --stop-loop)"))
         assertTrue(inner.contains("CG=/sys/fs/cgroup/oneios_session") && inner.contains("echo \$\$ > \"\$CG/cgroup.procs\""))
         assertTrue(inner.contains("echo 500 > /proc/\$\$/oom_score_adj"))
         assertTrue(inner.indexOf("oom_score_adj") < inner.indexOf("exec \"/data/runtime/\$R_XNUHOST\""))
@@ -2128,8 +2272,8 @@ class OneiosScriptTest {
         for (n in listOf("guest_start.sh", "bin/boot_status.sh", "oneios_root.sh")) {
             assertTrue(n, OneiosRoot.problems(OneiosRoot.Verb.SCRIPT, listOf(n, "10", sum)).isNotEmpty())
         }
-        val inner = code(switchScript).joinToString("\n").let { it.substring(it.indexOf("    --inner)"), it.indexOf("    --stop-loop)")) }
-        assertTrue(inner.contains("for d in runtime image control bin oneios_switch.sh oneios_return.sh; do"))
+        val inner = code(switchScript).joinToString("\n").let { it.substring(it.indexOf("    --inner|--stock-inner)"), it.indexOf("    --stop-loop)")) }
+        assertStagedRootReadOnly(inner)
         // A changed file is not taken, and what was staged stays.
         val icon = bootScreenFiles.last().readBytes()
         assertRefused(f.verb(OneiosRoot.Verb.SCRIPT, listOf("oneos_boot_icon.png", icon.size.toString(), sum), icon), "did not arrive intact")
@@ -2483,7 +2627,7 @@ class OneiosScriptTest {
     @Test
     fun theInnerShellTracesItselfAndIsWaitedForByItsProgress() {
         val sw = code(switchScript).joinToString("\n")
-        val inner = sw.substring(sw.indexOf("    --inner)"), sw.indexOf("    --stop-loop)"))
+        val inner = sw.substring(sw.indexOf("    --inner|--stock-inner)"), sw.indexOf("    --stop-loop)"))
         assertTrue(inner.contains("trap 'echo \"oneios inner: \$(date +%T) ended with status \$? in step: \$AT\"' EXIT"))
         assertTrue(inner.contains("at() { AT=\$*; echo \"oneios inner: \$(date +%T) \$*\"; }"))
         assertTrue(inner.indexOf("echo \$\$ 2>/dev/null > \"\$CTL/inner.pid\"") in 0 until inner.indexOf("cp \"\$BB\" \"\$CTL/busybox\""))
@@ -2493,7 +2637,7 @@ class OneiosScriptTest {
             "at \"making the mounts private\"" to "mount --make-rprivate /",
             "at \"binding the stage over /data\"" to "mount --bind \"\$STAGE\" /data",
             "at \"running busybox from the stage\"" to "\"\$BB\" true 2>/dev/null",
-            "at \"making /data/\$d read-only\"" to "mount -o remount,bind,ro",
+            "at \"making entire staged /data read-only\"" to "mount -o remount,bind,ro /data /data",
             "at \"checking that /data/control is read-only\"" to "> /data/control/.w",
             "at \"checking that One UI's /data is not visible\"" to "[ ! -e /data/system ]",
             "at \"session folders and the pid\"" to "echo \$\$ > /data/session/xnuhost.pid",
@@ -2513,7 +2657,14 @@ class OneiosScriptTest {
         val wait = session.substring(session.indexOf("unshare -m"), session.indexOf("XP=\$(cat \"\$SESSION/xnuhost.pid\""))
         assertTrue(wait.contains("inner_wait=150"))
         assertTrue(wait.contains("[ \"\$FRAMEWORK\" = 0 ] || inner_wait=40"))
-        assertTrue(wait.contains("while [ \$n -lt \"\$inner_wait\" ] && [ ! -s \"\$SESSION/xnuhost.pid\" ]; do"))
+        assertTrue(wait.contains("while [ ! -s \"\$SESSION/xnuhost.pid\" ]; do"))
+        assertTrue(wait.contains("elif [ \"\$n\" -ge \"\$inner_wait\" ]; then"))
+        assertTrue(wait.contains("framework_stock_healthy || break"))
+        assertTrue(wait.contains("stock_limit=\$(cat \"\$CTL/framework.deadline\""))
+        assertTrue(wait.contains("if [ \"\$stock_tick\" -ge \"\$stock_limit\" ]; then"))
+        assertTrue(wait.contains("release_stop_lock"))
+        assertTrue(wait.contains("STOCK_STARTUP_WAIT=FIXED_SESSION_DEADLINE"))
+        assertStagedRootReadOnly(inner)
         assertTrue(wait.contains("[ -n \"\$ip\" ] && kill -0 \"\$ip\" 2>/dev/null || break"))
         assertTrue(session.contains("the last lines of \$SESSION/xnuhost.log"))
     }
@@ -2981,7 +3132,7 @@ class OneiosScriptTest {
     @Test
     fun theSessionsNamespaceRunsBusyboxFromTheStageAfterTheBind() {
         val sw = switchScript.readText()
-        val inner = sw.substringAfter("    --inner)\n").substringBefore("\n        ;;\n")
+        val inner = sw.substringAfter("    --inner|--stock-inner)\n").substringBefore("\n        ;;\n")
         val bind = inner.indexOf("\"\$BB\" mount --bind \"\$STAGE\" /data")
         val copy = inner.indexOf("cp \"\$BB\" \"\$CTL/busybox\"")
         val switchTo = inner.indexOf("BB=/data/control/busybox")

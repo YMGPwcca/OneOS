@@ -266,7 +266,11 @@ class FullRunThermalContract(unittest.TestCase):
         self.assertLess(cutoff, stop)
         # Protected mode wakes once; experimental mode adds a bounded pulse train
         # and an immediate pre-stop wake.
-        self.assertEqual(3, source.count('input keyevent KEYCODE_WAKEUP'))
+        # Three existing wake calls and one bounded Edge wake call.
+        self.assertEqual(4, source.count('input keyevent KEYCODE_WAKEUP'))
+        self.assertIn('timeout 3 input keyevent KEYCODE_WAKEUP', source)
+        self.assertIn('EDGE_PANEL_AWAKE=OBSERVED_AFTER_WAKE', source)
+        self.assertIn('[ "$FW_STOCK" = 0 ] && [ -z "$armed" ]', source)
         self.assertIn('if [ "$FW_SOFT_THERMAL_OFF" = 1 ]; then', source)
         self.assertIn('FRAMEWORK_PANEL_WAKE=EXPERIMENTAL_4_WAKEUP_PULSES_EVERY_2S_PRE_STOP', source)
         self.assertIn('FRAMEWORK_FINAL_WAKE=KEYCODE_WAKEUP_IMMEDIATELY_PRE_STOP', source)
@@ -298,6 +302,7 @@ class FullRunThermalContract(unittest.TestCase):
             #!/bin/sh
             set -eu
             FRAMEWORK=1 FW_MODE=run armed= FW_SOFT_THERMAL_OFF="${TEST_SOFT_OFF:-0}"
+            FW_STOCK="${TEST_STOCK:-0}"
             SESSION="$TEST_ROOT/session"
             mkdir -p "$SESSION"
             watchdog_uint() {
@@ -331,6 +336,29 @@ class FullRunThermalContract(unittest.TestCase):
             __FRAGMENT__
             echo "MOCK_ARMED=$armed"
             """).replace("__FRAGMENT__", fragment)
+        # Stock mode must bypass this legacy wake/thermal fragment.
+        # The missing fake sysfs files are deliberate in this case.
+        with tempfile.TemporaryDirectory() as td:
+            result = subprocess.run(
+                ["sh", "-c", fixture],
+                env={
+                    **os.environ,
+                    "TEST_ROOT": td,
+                    "TEST_STOCK": "1",
+                    "TEST_WAKE_FAIL": "1",
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                0, result.returncode,
+                (result.stdout, result.stderr),
+            )
+            self.assertIn("MOCK_ARMED=\n", result.stdout)
+            self.assertNotIn("FRAMEWORK_PANEL_WAKE=", result.stdout)
+            self.assertNotIn("UNEXPECTED_THERMAL_GUARD_CALL", result.stderr)
+
         for never_release, hot_cpu, expected in (
             ("0", "40000", "CPU_MIN_COOLDOWN=THREE_HEALTHY_SAMPLES"),
             ("1", "40000", "BLOCKED_BEFORE_FRAMEWORK_STOP"),
