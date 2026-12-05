@@ -16,6 +16,7 @@
 #   oneios_switch.sh --stop-loop (internal) keeps One UI's zygote stopped
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
 #   oneios_switch.sh --usb-watch (internal) keeps adb on the USB gadget through the session
+#   oneios_switch.sh --sf-present TOK GEN (internal) records bounded SurfaceFlinger latency rows
 #
 # What a session never touches: One UI's /data beyond $STAGE (xnuhost's mount
 # namespace has the stage bound over /data), vold, keystore2, gatekeeper,
@@ -585,13 +586,16 @@ framework_deadline() {
         if [ "$expired" = 1 ] && [ "$(cat "$CTL/framework.deadline" 2>/dev/null)" = "$limit" ] &&
             [ "$(cat "$CTL/state" 2>/dev/null)" = running ] &&
             [ ! -e "$SESSION/return.request" ]; then
-            mode=$(cat "$CTL/framework.mode" 2>/dev/null)
-            if [ "$mode" = run ]; then
-                guest_pid=$(cat "$CTL/xnuhost.pid" 2>/dev/null)
-                guest_ns=$(cat "$CTL/mntns" 2>/dev/null)
-                [ -n "$guest_ns" ] && [ "$(readlink "$P/$guest_pid/ns/mnt" 2>/dev/null)" = "$guest_ns" ] || mode=
+            # The deadline itself is the evidence, whether or not the guest
+            # PID or namespace is still readable at this instant. Publish a
+            # complete record atomically; the return compares its exact text
+            # with return.request. Do not infer guest health from this marker.
+            elapsed_tmp=$(mktemp "$CTL/.framework.elapsed.XXXXXX") || elapsed_tmp=
+            if [ -n "$elapsed_tmp" ] && printf '%s\n' "$why" > "$elapsed_tmp"; then
+                mv -f "$elapsed_tmp" "$CTL/framework.elapsed" || rm -f "$elapsed_tmp"
+            else
+                rm -f "$elapsed_tmp"
             fi
-            [ -z "$mode" ] || printf '%s\n' "$why" > "$CTL/framework.elapsed"
         fi
         publish_return_request "$why"
         $SH "$SELF_RETURN" framework-deadline "$WD_GEN" && return 0
@@ -601,6 +605,90 @@ framework_deadline() {
     done
 }
 
+# Session-scoped SurfaceFlinger presentation evidence. This runs in init's
+# namespace beside the display helper, never in the guest, and writes only
+# the exact launch's file. --latency rows are raw (desired, actual, ready
+# timestamps); SF_SUMMARY counts rows, desired-present attempts and unique
+# actual-present timestamps. A repeated actual timestamp is NOT a repeated
+# guest frame, and none of these counters is physical FPS.
+sf_present_collector() { # <launch token> <watchdog generation>
+    [ "$FRAMEWORK" = 1 ] || return 0
+    sft=$1 sfg=$2
+    case "$sft" in ''|*[!0-9a-f]*) return 2 ;; esac
+    [ "${#sft}" = 32 ] || return 2
+    [ "$(cat "$CTL/framework.launch" 2>/dev/null)" = "$sft" ] || return 2
+    [ -z "$sfg" ] || [ "$(cat "$CTL/watchdog.generation" 2>/dev/null)" = "$sfg" ] || return 2
+    sfdir="$STAGE/launches/$sft"
+    [ -d "$sfdir" ] && [ ! -L "$sfdir" ] || return 2
+    sfout="$sfdir/sf-present.log"
+    [ ! -L "$sfout" ] || return 2
+    umask 077
+    true > "$sfout" || return 3
+    sfstart=$(watchdog_now 2>/dev/null) || sfstart=0
+    sflimit=$(cat "$CTL/framework.deadline" 2>/dev/null)
+    case "$sflimit" in ''|0[0-9]*|*[!0-9]*) sflimit=$((sfstart + 240)) ;; esac
+    printf 'SF_COLLECT_BEGIN token=%s boot=%s generation=%s pid=%s source=dumpsys_SurfaceFlinger_latency\n' \
+        "$sft" "$(boot_id)" "$sfg" "$$" >> "$sfout"
+    printf 'SF_SEMANTICS=raw_desired_actual_ready_ns;unique_actual_is_not_guest_frame;compositor_posts_are_not_physical_fps\n' >> "$sfout"
+    sf_reason=state_ended
+    sf_i=0
+    while [ "$sf_i" -lt 300 ]; do
+        sf_i=$((sf_i + 1))
+        [ "$(cat "$CTL/state" 2>/dev/null)" = running ] || { sf_reason=state_ended; break; }
+        [ "$(cat "$CTL/framework.launch" 2>/dev/null)" = "$sft" ] || { sf_reason=launch_changed; break; }
+        [ -z "$sfg" ] || [ "$(cat "$CTL/watchdog.generation" 2>/dev/null)" = "$sfg" ] || { sf_reason=generation_changed; break; }
+        [ "$(cat "$CTL/boot" 2>/dev/null)" = "$(boot_id)" ] || { sf_reason=boot_changed; break; }
+        sf_now=$(watchdog_now 2>/dev/null) || sf_now=0
+        [ "$sf_now" -le "$((sflimit + 5))" ] || { sf_reason=deadline; break; }
+        sf_list=$(timeout 3 dumpsys SurfaceFlinger --list 2>&1)
+        sf_list_rc=$?
+        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/')
+        sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
+        sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        if [ "$sf_count" = 0 ]; then
+            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display(#[0-9]+)?$')
+            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        fi
+        printf 'SF_PROBE mono_s=%s list_rc=%s exact_matches=%s\n' "$sf_now" "$sf_list_rc" "$sf_count" >> "$sfout"
+        if [ "$sf_list_rc" = 0 ] && [ "$sf_count" = 1 ]; then
+            sftmp=$(mktemp "$sfdir/.sf-latency.XXXXXX") || { sf_reason=tempfile_failed; break; }
+            printf 'SF_BEGIN mono_s=%s layer=%s\n' "$sf_now" "$sf_layer" >> "$sfout"
+            timeout 3 dumpsys SurfaceFlinger --latency "$sf_layer" > "$sftmp" 2>&1
+            sf_lat_rc=$?
+            cat "$sftmp" >> "$sfout"
+            printf 'SF_END rc=%s\n' "$sf_lat_rc" >> "$sfout"
+            awk '
+                NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+                    rows++
+                    if ($1 > 0) desired++
+                    if ($2 > 0) {
+                        actual++
+                        if (seen[$2]++) repeated++; else unique++
+                        if (!first) first=$2
+                        last=$2
+                    }
+                }
+                END {
+                    printf "SF_SUMMARY rows=%d desired_posts=%d valid_actual=%d unique_actual=%d repeated_actual=%d first_actual_ns=%s last_actual_ns=%s\n",
+                        rows+0, desired+0, actual+0, unique+0, repeated+0, first+0, last+0
+                }
+            ' "$sftmp" >> "$sfout"
+            rm -f "$sftmp"
+            [ "$sf_lat_rc" = 0 ] || printf 'SF_UNAVAILABLE reason=latency_failed rc=%s\n' "$sf_lat_rc" >> "$sfout"
+        else
+            if [ "$sf_list_rc" != 0 ]; then sf_why=list_command_failed
+            elif [ "$sf_count" = 0 ]; then sf_why=layer_not_found
+            else sf_why=ambiguous_layer; fi
+            printf 'SF_UNAVAILABLE reason=%s rc=%s exact_matches=%s\n' "$sf_why" "$sf_list_rc" "$sf_count" >> "$sfout"
+            printf '%s\n' "$sf_list" | grep -iF 'oneios' | head -n 12 | cut -c 1-240 |
+                sed 's/^/SF_LAYER_CANDIDATE /' >> "$sfout"
+        fi
+        sleep 1
+    done
+    [ "$sf_i" -lt 300 ] || sf_reason=bounded_max_samples
+    printf 'SF_COLLECT_END reason=%s samples=%s token=%s\n' "$sf_reason" "$sf_i" "$sft" >> "$sfout"
+    return 0
+}
 framework_pid_alive() {
     [ -r "$1" ] || return 1
     read -r checked_pid checked_birth 2>/dev/null < "$1" && watchdog_uint "$checked_pid" &&
@@ -1534,6 +1622,11 @@ case "$MODE" in
     --framework-test-stop)
         [ -n "$T" ] && [ "$FRAMEWORK" = 1 ] || exit 3
         stop_android_framework
+        exit $? ;;
+    --sf-present)
+        { [ -n "$T" ] || { [ "$FRAMEWORK" = 1 ] && [ "$(id -u)" = 0 ]; }; } || exit 3
+        [ "$#" -ge 3 ] || exit 3
+        sf_present_collector "$2" "$3"
         exit $? ;;
     --framework-deadline)
         framework_deadline "$2"
@@ -3588,6 +3681,17 @@ if [ "$FRAMEWORK" = 1 ]; then
     return_asked && end_for_return "the experimental display was ready"
     echo running > "$CTL/state" || fw_recover "could not record running guest"
     release_stop_lock
+fi
+if [ "$FRAMEWORK" = 1 ] && [ "$FW_MODE" = run ]; then
+    sf_token=$(cat "$CTL/framework.launch" 2>/dev/null)
+    case "$sf_token" in ''|*[!0-9a-f]*) sf_token= ;; esac
+    if [ "${#sf_token}" = 32 ]; then
+        "$BB" setsid "$SH" "$SELF" --sf-present "$sf_token" "$WD_GEN" \
+            8>&- </dev/null >/dev/null 2>&1 &
+        echo $! > "$CTL/sf-present.pid"
+    else
+        echo "SF presentation collector: no exact launch token; not started"
+    fi
 fi
 echo "=== [5/5] $(date +%T) Session running ==="
 echo "Auto-return to One UI: when xnuhost ends, on $SESSION/return.request, or without $SESSION/ready after ${ONEIOS_RETURN_MAX:-600}s"
