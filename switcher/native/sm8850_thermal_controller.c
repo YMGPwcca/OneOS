@@ -218,9 +218,14 @@ static int controller_init(struct oneios_thermal_controller *c,
     const char *stock_policy = getenv("ONEIOS_STOCK_CPU_POLICY");
     c->stock_interactive = stock && stock_policy &&
         !strcmp(stock_policy, "interactive-v1");
+    c->stock_graduated = stock && stock_policy &&
+        !strcmp(stock_policy, "interactive-v2");
     if (c->stock_interactive)
         fprintf(stderr, "STOCK_CPU_POLICY=interactive-v1 predictive_floor_pct=50 "
                 "predict_lookahead_ms=500 select=single_exact_env\n");
+    else if (c->stock_graduated)
+        fprintf(stderr, "STOCK_CPU_POLICY=interactive-v2 graduated_measured_steps=10,20 "
+                "hard_at_mc=80000 predictive_floor_pct=50 select=single_exact_env\n");
     c->freq_applied = stock ? 0 : initial_freq_pct;
     c->policy = (struct oneios_thermal_policy){
         .freq_pct = initial_freq_pct, .cpu_pct = g->cpu_pct, .floor_pct = qualified_floor_pct
@@ -310,13 +315,34 @@ static enum oneios_thermal_action stock_adjust(
         } else if (c->stock_interactive) c->stock_rise_streak = 0;
         if (s->cpu_mc >= 70000 || approaching) {
             unsigned cap = 10;
-            if (c->stock_interactive && s->cpu_mc < 70000) {
+            if (c->stock_graduated) {
+                if (s->cpu_mc >= 80000) {
+                    cap = 10;                       /* hard measured ceiling remains */
+                } else if (s->cpu_mc >= 75000) {
+                    cap = 20;
+                } else if (s->cpu_mc >= 70000) {
+                    /* Reduce measured demand in steps, but never synchronize
+                     * every vCPU and dependency into the 10% quota while the
+                     * junction is only just at the 70C target. */
+                    cap = c->groups->cpu_pct > 25 ? c->groups->cpu_pct - 10 : 25;
+                } else {
+                    unsigned current = c->groups->cpu_pct;
+                    cap = current > 50 ? current - min_u(20, current - 50) : 50;
+                }
+                /* The generic raw policy can be more aggressive than the
+                 * graduated measured step. Do not let it pull the group below
+                 * this measured floor; emergency and native paths already
+                 * returned above. */
+                if (c->groups->cpu_pct >= cap && next->cpu_pct < cap)
+                    next->cpu_pct = cap;
+            } else if (c->stock_interactive && s->cpu_mc < 70000) {
                 unsigned current = c->groups->cpu_pct;
                 cap = current > 50 ? current - min_u(20, current - 50) : 50;
             }
             if (c->groups->cpu_pct > cap)
                 fprintf(stderr, "STOCK_CPU_THROTTLE target_mc=70000 cpu_mc=%d previous_mc=%d predicted=%d quota_pct=%u policy=%s\n",
                         s->cpu_mc, c->last.cpu_mc, (int)approaching, cap,
+                        c->stock_graduated ? "interactive-v2" :
                         c->stock_interactive ? "interactive-v1" : "baseline-v1");
             limit = min_u(limit, cap);
             next->cool_samples = 0;

@@ -86,7 +86,7 @@ struct oneios_thermal_controller {
     /* Explicit, default-off stock CPU demand candidate. Baseline remains
      * the reviewed predictive-to-10% policy unless the launcher pins the
      * exact selector. */
-    bool stock_interactive;
+    bool stock_interactive, stock_graduated;
     unsigned stock_rise_streak;
     enum oneios_thermal_result fault_result;
 };

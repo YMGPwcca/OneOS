@@ -252,6 +252,19 @@ static void setup_stock_policy(struct fixture *x, bool interactive)
     CHECK(x->c.stock_managed && !x->c.freq_applied && !x->used);
     CHECK(x->c.stock_interactive == interactive);
 }
+static void setup_stock_v2(struct fixture *x)
+{
+    memset(x, 0, sizeof *x); active = x;
+    x->owned = true; x->freq = 73; x->g.cpu_pct = 35;
+    snprintf(x->g.name, sizeof x->g.name, "oneios_guest.%s", id.token);
+    CHECK(!setenv("ONEIOS_STOCK_CPU_POLICY", "interactive-v2", 1));
+    struct oneios_thermal_ops stock = ops;
+    stock.frequency_verify = NULL; stock.frequency_set = NULL;
+    CHECK(!oneios_thermal_controller_init_stock(&x->c, &x->g, &id, &stock, x));
+    CHECK(x->c.stock_managed && x->c.stock_graduated && !x->c.stock_interactive);
+    x->c.policy.cpu_pct = 35;
+    x->g.cpu_pct = 35;
+}
 static void setup_stock(struct fixture *x) { setup_stock_policy(x, false); }
 static enum oneios_thermal_result stock_tick(struct fixture *x, uint64_t seq, int temp, int sev)
 {
@@ -340,6 +353,34 @@ static void stock_predictive_quota_replay(void)
         drops++;
     }
     CHECK(drops == 4);
+}
+
+/* interactive-v2 keeps the 70C target but reduces measured demand in
+ * graduated steps instead of synchronizing every vCPU into 10% at the first
+ * sample at or above 70C. The v1 measured cut remains the negative control. */
+static void stock_graduated_policy(void)
+{
+    struct fixture x; setup_stock_v2(&x);
+    CHECK(stock_tick_ms(&x, 1, 1000, 70200, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 25 && !x.c.paused && !x.c.fault);
+    CHECK(stock_tick_ms(&x, 2, 1100, 71000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 25 && !x.c.paused && !x.c.fault);
+    CHECK(stock_tick_ms(&x, 3, 1200, 71800, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 25 && !x.c.paused && !x.c.fault);
+    CHECK(stock_tick_ms(&x, 4, 1300, 75000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 20 && !x.c.paused && !x.c.fault);
+    CHECK(stock_tick_ms(&x, 5, 1400, 80000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && x.c.policy.hard && !x.c.paused);
+
+    setup_stock_v2(&x);
+    CHECK(stock_tick(&x, 1, 55000, 4) == ONEIOS_THERMAL_PAUSED);
+    CHECK(x.g.cpu_pct == 10 && x.g.freeze_confirmed && x.gpu_closed);
+
+    /* The existing v1 measured path remains the 10% negative control. */
+    setup_stock_policy(&x, true);
+    x.g.cpu_pct = 35; x.c.policy.cpu_pct = 35;
+    CHECK(stock_tick_ms(&x, 1, 1000, 70200, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
 }
 
 /* The opt-in candidate must keep the 70C target and the hard/native paths,
@@ -554,6 +595,7 @@ int main(int argc, char **argv)
     normal_and_hard(); pause_and_resume(); stale_duplicate_and_wrong_session();
     failure_paths(); refusal_and_missing();
     stock_native_and_raw(); stock_predictive_quota_replay(); stock_interactive_policy();
+    stock_graduated_policy();
     stock_observed_predictive_replay();
     stock_target_and_spike(); stock_identity_and_refusal();
     printf("THERMAL_CONTROLLER=PASS checks=%u DEVICE_ACCESS=NONE\n", checks);
