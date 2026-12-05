@@ -2,6 +2,7 @@
 #include "sm8850_thermal_controller.h"
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static unsigned min_u(unsigned a, unsigned b) { return a < b ? a : b; }
@@ -214,6 +215,12 @@ static int controller_init(struct oneios_thermal_controller *c,
     }
     c->groups = g; c->id = *id; c->ops = *ops; c->ctx = ctx;
     c->stock_managed = stock;
+    const char *stock_policy = getenv("ONEIOS_STOCK_CPU_POLICY");
+    c->stock_interactive = stock && stock_policy &&
+        !strcmp(stock_policy, "interactive-v1");
+    if (c->stock_interactive)
+        fprintf(stderr, "STOCK_CPU_POLICY=interactive-v1 predictive_floor_pct=50 "
+                "predict_lookahead_ms=500 select=single_exact_env\n");
     c->freq_applied = stock ? 0 : initial_freq_pct;
     c->policy = (struct oneios_thermal_policy){
         .freq_pct = initial_freq_pct, .cpu_pct = g->cpu_pct, .floor_pct = qualified_floor_pct
@@ -271,27 +278,47 @@ static enum oneios_thermal_action stock_adjust(
         return ONEIOS_THERMAL_QUIESCE;
     }
     unsigned limit = sev < 0 ? c->groups->cpu_pct : budgets[sev];
-    /* Stock CPU target is 70C, not a fixed 40% duty cap. Reduce to
-     * minimum demand immediately at target or on a rapid approach.
-     * The forecast uses two real fresh samples, never a fabricated
-     * sensor reading. A false forecast can only reduce demand.
-     * 500ms lookahead, >=5C/s and >=60C; do not alter pause/resume
-     * or the independent severe/auxiliary thresholds. */
+    /* Stock CPU target is 70C, not a fixed 40% duty cap. The baseline
+     * policy reduces to 10% immediately at target or on a rapid approach.
+     * The opt-in interactive candidate keeps the same measured 70C target
+     * and severe/native/stale fail-closed paths, but:
+     *   - requires two consecutive rising samples (slope filter);
+     *   - projects 500ms ahead from those real samples;
+     *   - reduces gradually (at most 20 points) and never below a 50% floor
+     *     while still below the measured target, avoiding synchronized
+     *     vCPU starvation and rapid 10%/35% oscillation;
+     *   - still cuts to 10% immediately at >=70C, at native severity >=4,
+     *     at auxiliary limits, or when the raw policy latches a fault.
+     * A false forecast can only reduce demand. Neither variant changes
+     * pause/resume or independent severe/auxiliary thresholds. */
     if (!c->paused && !next->paused) {
         bool approaching = false;
         if (c->last.seq && s->ms > c->last.ms &&
             s->ms - c->last.ms <= ONEIOS_THERMAL_MAX_SAMPLE_AGE_MS &&
-            s->cpu_mc >= 60000 && s->cpu_mc > c->last.cpu_mc) {
+            s->cpu_mc > c->last.cpu_mc) {
             uint64_t dt = s->ms - c->last.ms;
             uint64_t rise = (uint64_t)(s->cpu_mc - c->last.cpu_mc);
-            approaching = dt >= 50 && rise * 1000 >= 5000 * dt &&
-                (uint64_t)s->cpu_mc + rise * 500 / dt >= 70000;
-        }
+            bool projected = dt && (uint64_t)s->cpu_mc + rise * 500 / dt >= 70000;
+            if (c->stock_interactive) {
+                c->stock_rise_streak = min_u(c->stock_rise_streak + 1, 8);
+                approaching = c->stock_rise_streak >= 2 && s->cpu_mc >= 62000 &&
+                    dt >= 50 && rise * 1000 >= 2000 * dt && projected;
+            } else {
+                approaching = s->cpu_mc >= 60000 && dt >= 50 &&
+                    rise * 1000 >= 5000 * dt && projected;
+            }
+        } else if (c->stock_interactive) c->stock_rise_streak = 0;
         if (s->cpu_mc >= 70000 || approaching) {
-            if (c->groups->cpu_pct > 10)
-                fprintf(stderr, "STOCK_CPU_THROTTLE target_mc=70000 cpu_mc=%d previous_mc=%d predicted=%d quota_pct=10\n",
-                        s->cpu_mc, c->last.cpu_mc, (int)approaching);
-            limit = min_u(limit, 10);
+            unsigned cap = 10;
+            if (c->stock_interactive && s->cpu_mc < 70000) {
+                unsigned current = c->groups->cpu_pct;
+                cap = current > 50 ? current - min_u(20, current - 50) : 50;
+            }
+            if (c->groups->cpu_pct > cap)
+                fprintf(stderr, "STOCK_CPU_THROTTLE target_mc=70000 cpu_mc=%d previous_mc=%d predicted=%d quota_pct=%u policy=%s\n",
+                        s->cpu_mc, c->last.cpu_mc, (int)approaching, cap,
+                        c->stock_interactive ? "interactive-v1" : "baseline-v1");
+            limit = min_u(limit, cap);
             next->cool_samples = 0;
             next->last_change_ms = s->ms;
         }

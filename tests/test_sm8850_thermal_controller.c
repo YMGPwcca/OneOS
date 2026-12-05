@@ -239,16 +239,20 @@ static void refusal_and_missing(void)
     CHECK(oneios_thermal_controller_tick(&x.c, NULL) == ONEIOS_THERMAL_FAULT_QUIESCED);
 }
 
-static void setup_stock(struct fixture *x)
+static void setup_stock_policy(struct fixture *x, bool interactive)
 {
     memset(x, 0, sizeof *x); active = x;
     x->owned = true; x->freq = 73; x->g.cpu_pct = 100;
     snprintf(x->g.name, sizeof x->g.name, "oneios_guest.%s", id.token);
+    if (interactive) CHECK(!setenv("ONEIOS_STOCK_CPU_POLICY", "interactive-v1", 1));
+    else CHECK(!unsetenv("ONEIOS_STOCK_CPU_POLICY"));
     struct oneios_thermal_ops stock = ops;
     stock.frequency_verify = NULL; stock.frequency_set = NULL;
     CHECK(!oneios_thermal_controller_init_stock(&x->c, &x->g, &id, &stock, x));
     CHECK(x->c.stock_managed && !x->c.freq_applied && !x->used);
+    CHECK(x->c.stock_interactive == interactive);
 }
+static void setup_stock(struct fixture *x) { setup_stock_policy(x, false); }
 static enum oneios_thermal_result stock_tick(struct fixture *x, uint64_t seq, int temp, int sev)
 {
     struct oneios_thermal_sample raw = sample(seq, temp);
@@ -338,6 +342,41 @@ static void stock_predictive_quota_replay(void)
     CHECK(drops == 4);
 }
 
+/* The opt-in candidate must keep the 70C target and the hard/native paths,
+ * but it must not return to 10% on a single predictive sample or oscillate
+ * between 10% and 35% during sustained moderate load. The production
+ * selector is read once by controller init; this test sets the exact env
+ * string and otherwise uses the same mocked providers as the baseline. */
+static void stock_interactive_policy(void)
+{
+    struct fixture x; setup_stock_policy(&x, true);
+    /* Two consecutive rising samples are required. One rise is filtered. */
+    CHECK(stock_tick_ms(&x, 1, 1000, 60000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 100);
+    CHECK(stock_tick_ms(&x, 2, 1100, 64000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 100 && !x.c.paused && !x.c.fault);
+    /* The second consecutive rise reduces gradually by 20 points. */
+    CHECK(stock_tick_ms(&x, 3, 1200, 68000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 80 && !x.c.paused && !x.c.fault);
+    /* Another projected rise reduces again; it never jumps to 10%. */
+    CHECK(stock_tick_ms(&x, 4, 1300, 69000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 60 && !x.c.paused && !x.c.fault);
+    /* The measured target remains an immediate 10% cut. */
+    CHECK(stock_tick_ms(&x, 5, 1400, 70000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+    /* A single sampled rise after the cut does not authorize a new drop. */
+    CHECK(stock_tick_ms(&x, 6, 1500, 64000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+    /* Native severity and raw severe remain fail-closed, not candidate
+     * exceptions. */
+    setup_stock_policy(&x, true);
+    CHECK(stock_tick(&x, 1, 55000, 4) == ONEIOS_THERMAL_PAUSED);
+    CHECK(x.g.cpu_pct == 10 && x.g.freeze_confirmed && x.gpu_closed);
+    setup_stock_policy(&x, false);
+    CHECK(stock_tick_ms(&x, 1, 1000, 60000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(stock_tick_ms(&x, 2, 1100, 66000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10); /* serialized baseline negative control */
+}
 static void stock_target_and_spike(void)
 {
     struct fixture x; setup_stock(&x);
@@ -484,7 +523,7 @@ int main(int argc, char **argv)
     if (argc != 1) return 2;
     normal_and_hard(); pause_and_resume(); stale_duplicate_and_wrong_session();
     failure_paths(); refusal_and_missing();
-    stock_native_and_raw(); stock_predictive_quota_replay();
+    stock_native_and_raw(); stock_predictive_quota_replay(); stock_interactive_policy();
     stock_target_and_spike(); stock_identity_and_refusal();
     printf("THERMAL_CONTROLLER=PASS checks=%u DEVICE_ACCESS=NONE\n", checks);
     return 0;

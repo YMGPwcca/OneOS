@@ -768,6 +768,25 @@ framework_stock_healthy() {
     so_now=$(watchdog_now) || return 1
     [ "$so_tick" -le "$so_now" ] && [ $((so_now - so_tick)) -le 5 ]
 }
+# The stock owner is a deadline-bounded helper. It must exit at the
+# independent deadline, not be reported as an early recovery-helper fault.
+# This predicate is deliberately boot/generation/launch/admission-bound and
+# rejects any stock-owner fault, so a genuine early helper failure still
+# reaches the helper-exit path even if the watcher wakes after the deadline.
+stock_deadline_reached() {
+    local deadline now
+    framework_stock_mode || return 1
+    [ ! -e "$CTL/stock.owner.fault" ] || return 1
+    [ "$(cat "$CTL/boot" 2>/dev/null)" = "$(boot_id)" ] &&
+        [ "$(cat "$CTL/framework.launch" 2>/dev/null)" = "$FW_LAUNCH" ] &&
+        [ "$(cat "$CTL/framework.stock-admission" 2>/dev/null)" = \
+            "$(watchdog_generation) $FW_LAUNCH $(boot_id)" ] || return 1
+    deadline=$(cat "$CTL/framework.deadline" 2>/dev/null) || return 1
+    watchdog_uint "$deadline" || return 1
+    now=$(watchdog_now) || return 1
+    [ "$now" -ge "$deadline" ]
+}
+
 framework_stock_admitted() {
     framework_stock_healthy &&
         [ "$(cat "$CTL/framework.stock-admission" 2>/dev/null)" = "$(watchdog_generation) $(cat "$CTL/framework.launch") $(boot_id)" ] &&
@@ -2240,8 +2259,14 @@ case "$MODE" in
             watchdog_lost && SCREEN="The watchdog feeder failed" && go "watchdog feeder failed"
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
             if [ "$FRAMEWORK" = 1 ]; then
-                framework_recovery_ready && framework_pid_alive "$CTL/framework.stoploop" ||
-                    go "a framework recovery helper exited"
+                if ! { framework_recovery_ready && framework_pid_alive "$CTL/framework.stoploop"; }; then
+                    if framework_stock_mode && stock_deadline_reached; then
+                        go "framework deadline reached at $(watchdog_now) (deadline $(cat "$CTL/framework.deadline" 2>/dev/null))"
+                    else
+                        sfault=$(cat "$CTL/stock.owner.fault" 2>/dev/null)
+                        go "a framework recovery helper exited${sfault:+ (stock $sfault)}"
+                    fi
+                fi
                 framework_down || go "Android Framework restarted unexpectedly"
                 [ "$fw_mode" != smoke ] || { sleep 1; continue; }
                 if [ $((t % 5)) = 0 ]; then

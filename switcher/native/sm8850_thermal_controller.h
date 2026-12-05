@@ -83,6 +83,11 @@ struct oneios_thermal_controller {
     unsigned freq_applied; /* zero when stock-managed; no vote */
     struct oneios_thermal_native_sample last_native;
     bool stock_managed, ready, fault, paused;
+    /* Explicit, default-off stock CPU demand candidate. Baseline remains
+     * the reviewed predictive-to-10% policy unless the launcher pins the
+     * exact selector. */
+    bool stock_interactive;
+    unsigned stock_rise_streak;
     enum oneios_thermal_result fault_result;
 };
 /* Verify preexisting, creator-configured minimum/initial bounds. No writes. */
