@@ -290,6 +290,54 @@ static void stock_native_and_raw(void)
     CHECK(oneios_thermal_controller_tick(&x.c, NULL) == ONEIOS_THERMAL_FAULT_QUIESCED);
     CHECK(x.freq == 73);
 }
+static enum oneios_thermal_result stock_tick_ms(struct fixture *x, uint64_t seq,
+                                                uint64_t ms, int temp, int sev)
+{
+    struct oneios_thermal_sample raw = sample(seq, temp);
+    struct oneios_thermal_native_sample native = {id, seq, ms, sev};
+    raw.ms = ms;
+    x->now = ms;
+    return oneios_thermal_controller_tick_stock(&x->c, &raw, sev < 0 ? NULL : &native);
+}
+/* Replay the Control A shape: the stock owner starts at 10% demand, the
+ * generic cool path raises it in 5-point steps, and a fresh rising CPU
+ * sample below 70 C triggers the two-sample forecast and drops it to 10.
+ * The exact predicate is production source; this test never changes it. */
+static void stock_predictive_quota_replay(void)
+{
+    struct fixture x; setup_stock(&x);
+    x.g.cpu_pct = 10;
+    x.c.policy.cpu_pct = 10;
+    uint64_t seq = 1, ms = 1000;
+    for (unsigned i = 0; i < 60; i++, seq++, ms += 100)
+        CHECK(stock_tick_ms(&x, seq, ms, 44000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct > 10 && x.g.cpu_pct <= 35);
+    CHECK(!x.c.paused && !x.c.fault);
+    clear_trace(&x);
+    CHECK(stock_tick_ms(&x, seq++, ms, 60000, 0) == ONEIOS_THERMAL_RUNNING); ms += 100;
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+    CHECK(strchr(x.trace, 'c') != NULL);
+    CHECK(stock_tick_ms(&x, seq++, ms, 66000, 0) == ONEIOS_THERMAL_RUNNING); ms += 100;
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+    /* At the target, without a rising pair, the 10% demand is sustained. */
+    for (unsigned i = 0; i < 100; i++, seq++, ms += 100)
+        CHECK(stock_tick_ms(&x, seq, ms, 65000, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+    /* Repeated cooling and fresh approach produce the observed oscillation,
+     * but never a pause, a fault, or an increase above the qualified band. */
+    unsigned drops = 0;
+    for (unsigned cycle = 0; cycle < 4; cycle++) {
+        for (unsigned i = 0; i < 60; i++, seq++, ms += 100)
+            CHECK(stock_tick_ms(&x, seq, ms, 44000, 0) == ONEIOS_THERMAL_RUNNING);
+        CHECK(x.g.cpu_pct > 10);
+        CHECK(stock_tick_ms(&x, seq++, ms, 60000, 0) == ONEIOS_THERMAL_RUNNING); ms += 100;
+        CHECK(stock_tick_ms(&x, seq++, ms, 66000, 0) == ONEIOS_THERMAL_RUNNING); ms += 100;
+        CHECK(x.g.cpu_pct == 10 && !x.c.paused && !x.c.fault);
+        drops++;
+    }
+    CHECK(drops == 4);
+}
+
 static void stock_target_and_spike(void)
 {
     struct fixture x; setup_stock(&x);
@@ -436,7 +484,8 @@ int main(int argc, char **argv)
     if (argc != 1) return 2;
     normal_and_hard(); pause_and_resume(); stale_duplicate_and_wrong_session();
     failure_paths(); refusal_and_missing();
-    stock_native_and_raw(); stock_target_and_spike(); stock_identity_and_refusal();
+    stock_native_and_raw(); stock_predictive_quota_replay();
+    stock_target_and_spike(); stock_identity_and_refusal();
     printf("THERMAL_CONTROLLER=PASS checks=%u DEVICE_ACCESS=NONE\n", checks);
     return 0;
 }
