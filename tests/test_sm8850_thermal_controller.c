@@ -377,6 +377,36 @@ static void stock_interactive_policy(void)
     CHECK(stock_tick_ms(&x, 2, 1100, 66000, 0) == ONEIOS_THERMAL_RUNNING);
     CHECK(x.g.cpu_pct == 10); /* serialized baseline negative control */
 }
+/* The 27 predictive markers in the latest physical stock-owner.log, in
+ * order, as (previous_cpu_mc, cpu_mc). Replaying them through the actual
+ * production controller must not authorize a full 10% cut merely because
+ * the forecast crossed the 70C target; the interactive-v1 candidate must
+ * stay at or above its 50% predictive floor and must not pause or fault. */
+static const unsigned observed_pairs[][2] = {
+    {60600, 62900}, {59800, 65200}, {57600, 62300}, {56300, 60000},
+    {58800, 62300}, {54400, 60700}, {57100, 62900}, {58300, 61900},
+    {57600, 61100}, {59400, 62500}, {55700, 60000}, {56300, 60700},
+    {56800, 60700}, {54900, 61500}, {59000, 62300}, {57100, 60300},
+    {53200, 60300}, {56000, 61700}, {58400, 61500}, {56100, 60300},
+    {62900, 65200}, {54800, 61500}, {58300, 61400}, {58400, 63900},
+    {54100, 60000}, {60200, 63700}, {58400, 62900}
+};
+
+static void stock_observed_predictive_replay(void)
+{
+    struct fixture x; setup_stock_policy(&x, true);
+    uint64_t seq = 1, ms = 1000;
+    for (unsigned i = 0; i < sizeof observed_pairs / sizeof observed_pairs[0]; i++) {
+        CHECK(stock_tick_ms(&x, seq++, ms, (int)observed_pairs[i][0], 0) == ONEIOS_THERMAL_RUNNING);
+        ms += 100;
+        CHECK(stock_tick_ms(&x, seq++, ms, (int)observed_pairs[i][1], 0) == ONEIOS_THERMAL_RUNNING);
+        ms += 100;
+        CHECK(!x.c.paused && !x.c.fault);
+        CHECK(x.g.cpu_pct >= 50);
+    }
+    CHECK(x.g.cpu_pct >= 50);
+}
+
 static void stock_target_and_spike(void)
 {
     struct fixture x; setup_stock(&x);
@@ -524,6 +554,7 @@ int main(int argc, char **argv)
     normal_and_hard(); pause_and_resume(); stale_duplicate_and_wrong_session();
     failure_paths(); refusal_and_missing();
     stock_native_and_raw(); stock_predictive_quota_replay(); stock_interactive_policy();
+    stock_observed_predictive_replay();
     stock_target_and_spike(); stock_identity_and_refusal();
     printf("THERMAL_CONTROLLER=PASS checks=%u DEVICE_ACCESS=NONE\n", checks);
     return 0;
