@@ -146,11 +146,62 @@ do_reboot() { # <reason word>
     echo b > "$P/sysrq-trigger" 2>/dev/null
     exit 1
 }
+# Return evidence is append-once per boot/generation, never a last-writer
+# status line. A complete temporary record is linked into place without
+# replacing an existing record: concurrent deadline/watcher/guard callers
+# cannot interleave or overwrite it, and a writer killed before the link
+# leaves no partial return.outcome behind.
+outcome_identity() { # <generation>; print "<generation> <boot>" only when both match this session
+    oi_gen=$1
+    [ -n "$oi_gen" ] || return 1
+    oi_now_gen=$(cat "$CTL/watchdog.generation" 2>/dev/null) || return 1
+    [ "$oi_now_gen" = "$oi_gen" ] || return 1
+    oi_boot=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null) || return 1
+    [ -n "$oi_boot" ] && [ "$(cat "$CTL/boot" 2>/dev/null)" = "$oi_boot" ] || return 1
+    printf '%s %s\n' "$oi_gen" "$oi_boot"
+}
+outcome_publish() { # <complete one-line body> <generation or empty>
+    op_body=$1 op_gen=${2:-}
+    if [ -n "$op_gen" ]; then
+        outcome_identity "$op_gen" >/dev/null || return 1
+    fi
+    op_tmp=$(mktemp "$S/.return.outcome.XXXXXX") || return 1
+    printf '%s\n' "$op_body" > "$op_tmp" || { rm -f "$op_tmp"; return 1; }
+    # A test-only hold window makes the interrupted-writer case deterministic.
+    if [ -n "$T" ] && [ "${ONEIOS_TEST_OUTCOME_HOLD:-0}" = 1 ]; then
+        true > "$CTL/outcome.ready"
+        op_i=0
+        while [ ! -e "$CTL/outcome.allow" ] && [ $op_i -lt 5000000 ]; do op_i=$((op_i + 1)); done
+    fi
+    # ln(1) without -f is the no-replace commit point (same filesystem).
+    if ln -T "$op_tmp" "$S/return.outcome" 2>/dev/null; then op_rc=0; else op_rc=1; fi
+    rm -f "$op_tmp"
+    return $op_rc
+}
+outcome_publish_exact() { # <legacy one-line body>; same no-replace commit point
+    oe_body=$1
+    oe_tmp=$(mktemp "$S/.return.outcome.XXXXXX") || return 1
+    printf '%s\n' "$oe_body" > "$oe_tmp" || { rm -f "$oe_tmp"; return 1; }
+    if ln -T "$oe_tmp" "$S/return.outcome" 2>/dev/null; then oe_rc=0; else oe_rc=1; fi
+    rm -f "$oe_tmp"
+    return $oe_rc
+}
 failsafe() {
     say "FAILSAFE: $* - rebooting into One UI instead"
-    echo "failsafe $(date +%s) $*" > "$S/return.outcome"
+    fs_gen=$(cat "$CTL/watchdog.generation" 2>/dev/null)
+    fs_boot=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)
+    outcome_publish "failsafe $(date +%s) $* generation=${fs_gen:-unavailable} boot=${fs_boot:-unavailable}" "$fs_gen" ||
+        { [ -z "$fs_gen" ] &&
+            outcome_publish_exact "failsafe $(date +%s) $* generation=unavailable boot=unavailable"; }
     do_reboot oneios-inplace-failsafe
 }
+# Test-only seam: exercise the production receipt commit without stopping a
+# session. Only a test root may reach it; the phone never sets this variable.
+if [ -n "$T" ] && [ "${ONEIOS_TEST_RECEIPT_ONLY:-0}" = 1 ]; then
+    [ "$#" -eq 3 ] || exit 2
+    outcome_publish "$3" "$2"
+    exit $?
+fi
 
 shmem_mode() {
     # Sysfs lists the modes with the active one in brackets. The fake node
@@ -546,14 +597,18 @@ if [ "$WHO" = --guard ]; then
         if [ "$lim" -gt 0 ] && [ $in -ge "$lim" ]; then
             [ "$(cat "$CTL/return.guard" 2>/dev/null)" = "$tok" ] || exit 0
             say "GUARD: '${cur#* }' did not finish within ${lim}s - rebooting into One UI"
-            echo "failsafe $(date +%s) '${cur#* }' did not finish within ${lim}s" > "$S/return.outcome"
+            gr_gen=$(cat "$CTL/watchdog.generation" 2>/dev/null)
+            gr_boot=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)
+            outcome_publish "failsafe $(date +%s) '${cur#* }' did not finish within ${lim}s generation=${gr_gen:-unavailable} boot=${gr_boot:-unavailable}" "$gr_gen" || :
             do_reboot oneios-return-guard
         fi
         sleep 2; t=$((t + 2))
     done
     [ "$(cat "$CTL/return.guard" 2>/dev/null)" = "$tok" ] || exit 0
     say "GUARD: the return did not finish within ${GUARD_MAX}s (last step: $(cat "$CTL/return.step" 2>/dev/null)) - rebooting into One UI"
-    echo "failsafe $(date +%s) the return did not finish within ${GUARD_MAX}s (last step: $(cat "$CTL/return.step" 2>/dev/null))" > "$S/return.outcome"
+    gg_gen=$(cat "$CTL/watchdog.generation" 2>/dev/null)
+    gg_boot=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)
+    outcome_publish "failsafe $(date +%s) the return did not finish within ${GUARD_MAX}s (last step: $(cat "$CTL/return.step" 2>/dev/null)) generation=${gg_gen:-unavailable} boot=${gg_boot:-unavailable}" "$gg_gen" || :
     do_reboot oneios-return-guard
 fi
 # The tests' way in (against a fake phone): the USB step of the return alone.
@@ -573,7 +628,10 @@ say "=== Return to One UI ($WHO), session state '$(cat "$CTL/state" 2>/dev/null)
 # The reboot return needs no session state and no lock.
 if [ "$WHO" = reboot ]; then
     say "Reboot return asked"
-    echo "reboot $(date +%s) asked" > "$S/return.outcome"
+    rb_gen=$(cat "$CTL/watchdog.generation" 2>/dev/null)
+    rb_boot=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)
+    outcome_publish "reboot $(date +%s) asked generation=${rb_gen:-unavailable} boot=${rb_boot:-unavailable}" "$rb_gen" ||
+        { [ -z "$rb_gen" ] && outcome_publish_exact "reboot $(date +%s) asked"; }
     do_reboot oneios-return
 fi
 
@@ -596,8 +654,20 @@ if [ "$FRAMEWORK" = 1 ] &&
         keys:*) kind=key ;;
         *) kind=deadline-or-manual ;;
     esac
-    say "SM8850 reboot-only return: $WHO, trigger $kind; no in-place watchdog handback"
-    printf 'reboot-%s %s who=%s reason=%s\n' "$kind" "$(date +%s)" "$WHO" "$trigger" > "$S/return.outcome"
+    # A watcher that acts on the deadline request is the messenger, not the
+    # origin. Keep the receipt attribution deterministic even when the
+    # watcher wins the race to this branch, and include the exact session
+    # generation/boot that authorized it.
+    rwho=$WHO
+    case "$kind:$trigger" in
+        deadline-or-manual:"framework deadline reached"*) rwho=framework-deadline ;;
+    esac
+    rgen=${2:-$(cat "$CTL/watchdog.generation" 2>/dev/null)}
+    rboot=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)
+    say "SM8850 reboot-only return: $WHO (origin $rwho), trigger $kind; no in-place watchdog handback"
+    outcome_publish "reboot-${kind} $(date +%s) who=${rwho} reason=${trigger} generation=${rgen:-unavailable} boot=${rboot:-unavailable} actor=${WHO}" "$rgen" ||
+        { [ -z "$rgen" ] &&
+            outcome_publish_exact "reboot-${kind} $(date +%s) who=${rwho} reason=${trigger} generation=unavailable boot=${rboot:-unavailable} actor=${WHO}"; }
     do_reboot oneios-sm8850-reboot-return
 fi
 case "$(cat "$CTL/state" 2>/dev/null)" in
@@ -760,6 +830,7 @@ end_display() {
         while [ $dn -lt 5 ] && [ -d "$P/$dp" ]; do sleep 0.2; dn=$((dn + 1)); done
         [ -d "$P/$dp" ] && kill -9 "$dp" 2>/dev/null
     done
+    end_helper "$CTL/sf-present.pid" --sf-present
     [ ! -s "$CTL/display.log" ] || say "display helper: $(tail -n 2 "$CTL/display.log" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
     return 0
 }
@@ -843,7 +914,7 @@ if [ "$early" = 1 ]; then
     end_helper "$CTL/stop-loop.pid" --stop-loop
     end_helper "$CTL/feeder.pid" --feed
     restore_shmem
-    echo "inplace $(date +%s) One UI was never stopped" > "$S/return.outcome"
+    outcome_publish_exact "inplace $(date +%s) One UI was never stopped" || :
     finished
     say "The switch ended before One UI's framework was stopped: left it running."
     echo returned > "$CTL/state"
@@ -1109,7 +1180,7 @@ if [ "$FRAMEWORK" = 1 ]; then
         esac
     fi
 fi
-echo "inplace $(date +%s) $(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" > "$S/return.outcome"
+outcome_publish_exact "inplace $(date +%s) $(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" || :
 finished
 say "One UI restored in place ($(getenforce 2>/dev/null))."
 # Last: whoever waits for this state finds everything above done.
