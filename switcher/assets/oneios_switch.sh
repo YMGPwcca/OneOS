@@ -169,6 +169,51 @@ deadline_receipt() { # <control dir> <reason>
     } > "$dd/deadline.receipt.tmp" 2>/dev/null && mv -f "$dd/deadline.receipt.tmp" "$dd/deadline.receipt" 2>/dev/null
     return 0
 }
+# The thermal guard publishes one line each second. It is bound to the guard process (pid and starttime), the boot,
+# and the session token; the watcher treats a missing, stale, foreign or non-OK line as a safety fault.
+thermal_birth() { # <pid>
+    f="$P/$1/stat"
+    [ -f "$f" ] || f="/proc/$1/stat"
+    sed 's/^.*) //' "$f" 2>/dev/null | awk '$1!="Z"&&$1!="X"{print $20;exit}'
+}
+thermal_beat() { # <status> <sample> <cpu> <gpu> <ddr> <bat> <lrp> <ap>
+    hb="$CTL/thermal.guard.heartbeat"
+    now=$(mono_now 2>/dev/null) || return 1
+    birth=$(thermal_birth "$$")
+    [ -n "$birth" ] || return 1
+    {
+        echo "v1 $(boot_id) $(conf "$CTL/deadline" token) $$ $birth $now $2 $1 $3 $4 $5 $6 $7 $8"
+    } > "$hb.tmp" 2>/dev/null && chmod 600 "$hb.tmp" 2>/dev/null && mv -f "$hb.tmp" "$hb" 2>/dev/null
+}
+thermal_check() { # <control dir>: 0 valid/grace, 67 not yet, 68 stale, 69 identity/token/status fault
+    dd=$1
+    hb="$dd/thermal.guard.heartbeat"
+    [ -f "$hb" ] && [ ! -L "$hb" ] || {
+        [ -f "$dd/thermal.started" ] || return 67
+        st=$(mono_now 2>/dev/null) || return 68
+        ss=$(cat "$dd/thermal.started" 2>/dev/null)
+        case "$ss" in ''|*[!0-9]*) return 68 ;; esac
+        [ $((st - ss)) -le 10 ] && return 67
+        return 68
+    }
+    root_only "$hb" || return 69
+    set -- $(cat "$hb" 2>/dev/null)
+    [ $# -eq 14 ] && [ "$1" = v1 ] || return 69
+    [ "$2" = "$(boot_id)" ] || return 69
+    [ -n "$3" ] && [ "$3" = "$(cat "$dd/keys/session" 2>/dev/null)" ] || return 69
+    gp=$(cat "$dd/thermal.pid" 2>/dev/null)
+    [ -n "$gp" ] && [ "$4" = "$gp" ] || return 69
+    [ -n "$5" ] && [ "$5" = "$(thermal_birth "$gp")" ] || return 69
+    now=$(mono_now 2>/dev/null) || return 68
+    case "$6" in ''|*[!0-9]*) return 69 ;; esac
+    [ "$6" -le "$now" ] && [ $((now - $6)) -le 5 ] || return 68
+    [ "$8" = OK ] || return 69
+    for v in "$9" "${10}" "${11}" "${12}" "${13}" "${14}"; do
+        case "$v" in ''|*[!0-9]*) return 69 ;; esac
+    done
+    return 0
+}
+
 # "dev:inode:size:mtime" of a file: what root recorded when it staged it.
 file_id() { stat -c '%d:%i:%s:%Y' "$1" 2>/dev/null; }
 
@@ -1642,6 +1687,7 @@ case "$MODE" in
         [ -n "$T" ] || [ "$(id -u 2>/dev/null)" = 0 ] || { echo "thermal guard: not root"; exit 2; }
         tg_fault() {
             why=$1 det=$2
+            thermal_beat FAULT 0 "${cpu:-0}" "${gpu:-0}" "${ddr:-0}" "${bat:-0}" "${lrp:-0}" "${ap:-0}" 2>/dev/null || true
             tb=$(boot_id)
             tt=$(conf "$CTL/deadline" token)
             {
@@ -1655,6 +1701,14 @@ case "$MODE" in
             echo "THERMAL_FAULT=$why $det"
             exit 0
         }
+        tg_sensors() {
+            for z in "$T"/sys/class/thermal/thermal_zone[0-9]*; do
+                [ -d "$z" ] || continue
+                typ=$(cat "$z/type" 2>/dev/null) || continue
+                case "$typ" in cpu-hw-trip-*|xo-therm) continue ;; esac
+                case "$typ" in cpu-*|cpuss-*|gpuss-*|ddr) echo "$z $typ" ;; esac
+            done | sort
+        }
         tg_read() { # <file>: a single unsigned value, no symlink, no second line
             [ -f "$1" ] && [ ! -L "$1" ] || return 1
             v=$(cat "$1" 2>/dev/null) || return 1
@@ -1665,12 +1719,24 @@ case "$MODE" in
         tboot=$(boot_id); [ -n "$tboot" ] || exit 3
         tok=$(conf "$CTL/deadline" token)
         [ -n "$tok" ] || tg_fault token_missing "no deadline token"
+        MAN="$CTL/thermal.guard.sensors"
+        tg_sensors > "$MAN.tmp" 2>/dev/null && chmod 600 "$MAN.tmp" && mv -f "$MAN.tmp" "$MAN" ||
+            tg_fault sensor_identity "cannot record the sensor set"
+        [ -s "$MAN" ] || tg_fault sensor_identity "no usable thermal zones"
+        for p in "$T/sys/class/power_supply/battery/temp" "$T/sys/class/power_supply/battery/lrp" "$T/sys/class/sec/sec-ap-thermistor/temperature"; do
+            [ -f "$p" ] && [ ! -L "$p" ] || tg_fault sensor_identity "missing auxiliary sensor $p"
+        done
         miss=0
         say_once=1
+        sample=0
         while :; do
+            sample=$((sample+1))
             case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned) exit 0 ;; esac
             [ "$(boot_id)" = "$tboot" ] || tg_fault boot_changed "guard boot $tboot"
             cpu=0 gpu=0 ddr=0; cpu_n=0; gpu_n=0; ddr_n=0; bad=0
+            tg_sensors > "$MAN.cur" 2>/dev/null
+            cmp -s "$MAN" "$MAN.cur" || bad=1
+            rm -f "$MAN.cur"
             for z in "$T"/sys/class/thermal/thermal_zone[0-9]*; do
                 [ -d "$z" ] || continue
                 typ=$(cat "$z/type" 2>/dev/null) || { bad=1; continue; }
@@ -1698,10 +1764,13 @@ case "$MODE" in
                 [ "${lrp:-0}" -lt 1 ] || [ "${lrp:-0}" -gt 1200 ] ||
                 [ "${ap:-0}" -lt 1 ] || [ "${ap:-0}" -gt 1200 ]; then
                 miss=$((miss+1))
+                thermal_beat MISS "$sample" "${cpu:-0}" "${gpu:-0}" "${ddr:-0}" "${bat:-0}" "${lrp:-0}" "${ap:-0}" 2>/dev/null || true
                 [ "$miss" -lt 3 ] || tg_fault sensor_stale "misses=$miss cpu=$cpu_n gpu=$gpu_n ddr=$ddr_n bat=${bat:-?} lrp=${lrp:-?} ap=${ap:-?}"
                 sleep 1
                 continue
             fi
+            thermal_beat OK "$sample" "$cpu" "$gpu" "$ddr" "$bat" "$lrp" "$ap" 2>/dev/null ||
+                tg_fault heartbeat "cannot publish the guard heartbeat"
             if [ "$say_once" = 1 ]; then
                 echo "guard: boot $tboot token $tok cpu_mC=$cpu gpu_mC=$gpu ddr_mC=$ddr bat_dC=$bat lrp_dC=$lrp ap_dC=$ap (emergency 90000/95000/95000/480/500/700)"
                 say_once=0
@@ -1764,6 +1833,12 @@ case "$MODE" in
                 deadline_receipt "$CTL" "deadline-$drc"
                 go "the session deadline ${DMAX}s was reached before the guest became ready"
             fi
+            tcc=0; thermal_check "$CTL" || tcc=$?
+            if [ "$DMAX" -gt 0 ] && [ "$tcc" != 0 ] && [ "$tcc" != 67 ]; then
+                SCREEN="the independent thermal guard stopped reporting ($tcc)"
+                deadline_receipt "$CTL" "thermal-$tcc"
+                go "the thermal guard heartbeat is invalid before the guest became ready ($tcc)"
+            fi
             [ $t -lt 60 ] || { SCREEN="iOS did not start within 60 s"; go "the switch did not start xnuhost within 60 s"; }
             sleep 1; t=$((t + 1))
         done
@@ -1793,6 +1868,16 @@ case "$MODE" in
                 esac
                 deadline_receipt "$CTL" "deadline-$drc"
                 go "session deadline: $SCREEN (config/session.max ${DMAX}s)"
+            fi
+            tcc=0; thermal_check "$CTL" || tcc=$?
+            if [ "$DMAX" -gt 0 ] && [ "$tcc" != 0 ] && [ "$tcc" != 67 ]; then
+                case "$tcc" in
+                    68) SCREEN="the independent thermal guard heartbeat is stale" ;;
+                    69) SCREEN="the independent thermal guard heartbeat is foreign or failed" ;;
+                    *) SCREEN="the independent thermal guard heartbeat is unreadable" ;;
+                esac
+                deadline_receipt "$CTL" "thermal-$tcc"
+                go "thermal heartbeat: $SCREEN ($tcc)"
             fi
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
             if ! { [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ]; }; then
@@ -2094,10 +2179,12 @@ if [ "$SMAX" -gt 0 ]; then
         $SH "$STAGE/oneios_return.sh" thermal-guard-not-started
         exit 4
     }
+    mono_now > "$CTL/thermal.started" 2>/dev/null || true
+    chmod 600 "$CTL/thermal.started" 2>/dev/null || true
     echo "Thermal guard armed: pid $(cat "$CTL/thermal.pid"), emergency limits 90/95/95 C junction, 48/50/70 C battery/LRP/AP"
 fi
-echo "Return to One UI: hold Volume Up + Volume Down for 3 s (key devices: $(echo $KDEVS)); watcher $(cat "$CTL/watcher.pid"), key readers $(tr '\n' ' ' < "$CTL/keys/pids")"
-echo "If that does nothing: hold Power + Volume Down until the phone restarts (about 7 s). It restarts into One UI."
+echo "Return to One UI: use the OneOS app or ADB return; do NOT use the Volume Up + Volume Down chord while USB is connected."
+echo "Hardware fallback: hold Power + Volume Down until the phone restarts (about 7 s). It restarts into One UI."
 [ "$SMODE" = hosted ] || echo "Android takeover: the same ways back, in place first; a restart into One UI only where the in-place return cannot put One UI back (a failed check, a stopped service that does not come back, or the takeover's CPU cap that cannot be written back)"
 
 # A return asked while the switch runs (the watcher, the key readers, the app,
