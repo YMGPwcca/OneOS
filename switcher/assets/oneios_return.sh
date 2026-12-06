@@ -144,6 +144,7 @@ do_reboot() { # <reason word>
 failsafe() {
     say "FAILSAFE: $* - rebooting into One UI instead"
     echo "failsafe $(date +%s) $*" > "$S/return.outcome"
+    [ ! -f "$CTL/deadline.receipt" ] || echo "result=failsafe $(cat "$S/return.outcome")" >> "$CTL/deadline.receipt" 2>/dev/null
     do_reboot oneios-inplace-failsafe
 }
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;
@@ -740,6 +741,7 @@ if [ ! -e "$CTL/stopped" ] && ! framework_down; then
     true > "$CTL/feeder.off"
     end_helper "$CTL/stop-loop.pid" --stop-loop
     end_helper "$CTL/feeder.pid" --feed
+    end_helper "$CTL/thermal.pid" --thermal-guard
     [ -z "$CG" ] || rmdir "$CG" 2>/dev/null
     # A switch that wrote advise and ended before its stop mark (it writes both
     # under the stop lock, the mode first): One UI runs, so a mode that cannot
@@ -1023,7 +1025,9 @@ done
 # that nothing of the framework's start comes after it; before the feeder ends.
 usb_rearm
 end_helper "$CTL/feeder.pid" --feed
+end_helper "$CTL/thermal.pid" --thermal-guard
 echo "inplace $(date +%s) $(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" > "$S/return.outcome"
+[ ! -f "$CTL/deadline.receipt" ] || echo "result=inplace $(cat "$S/return.outcome")" >> "$CTL/deadline.receipt" 2>/dev/null
 finished
 say "One UI restored in place ($(getenforce 2>/dev/null))."
 # Last: whoever waits for this state finds everything above done.

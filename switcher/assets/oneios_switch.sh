@@ -105,6 +105,70 @@ conf() { # <file> <key>: the value of key=value, first match
     sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
 }
 boot_id() { cat "$T/proc/sys/kernel/random/boot_id" 2>/dev/null; }
+# The qualification deadline is device-side and monotonic: it never depends on the PC, adb or the guest, and a
+# watcher that is late still reads the same absolute start. Uptime is the kernel's boot-relative clock.
+mono_now() {
+    f="${ONEIOS_DEADLINE_UPTIME:-$P/uptime}"
+    read -r up _ < "$f" 2>/dev/null || return 1
+    up=${up%%.*}
+    case "$up" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#up}" -le 10 ] || return 1
+    printf '%s\n' "$up"
+}
+deadline_arm() { # <control dir> <seconds> <token>
+    dd=$1 max=$2 tok=$3
+    case "$max" in ''|*[!0-9]*) return 2 ;; esac
+    [ "$max" -ge 1 ] && [ "$max" -le 86400 ] || return 2
+    case "$tok" in ''|*[!A-Za-z0-9._-]*) return 2 ;; esac
+    now=$(mono_now) || return 3
+    boot=$(boot_id) || return 3
+    [ -n "$boot" ] || return 3
+    { echo "boot=$boot"; echo "token=$tok"; echo "start=$now"; echo "max=$max"; } > "$dd/deadline.tmp" || return 4
+    chmod 600 "$dd/deadline.tmp" 2>/dev/null
+    mv -f "$dd/deadline.tmp" "$dd/deadline" || return 4
+    [ "$(conf "$dd/deadline" boot)" = "$boot" ] && [ "$(conf "$dd/deadline" token)" = "$tok" ] &&
+        [ "$(conf "$dd/deadline" start)" = "$now" ] && [ "$(conf "$dd/deadline" max)" = "$max" ] || return 5
+    echo "$now"
+}
+deadline_check() { # <control dir>: 0 valid, 75 expired, 65 stale/another boot, 66 missing/bad
+    dd=$1
+    [ -f "$dd/deadline" ] && [ ! -L "$dd/deadline" ] || return 66
+    db=$(conf "$dd/deadline" boot) dt=$(conf "$dd/deadline" token)
+    ds=$(conf "$dd/deadline" start) dm=$(conf "$dd/deadline" max)
+    case "$ds:$dm" in *[!0-9:]*|:*) return 66 ;; esac
+    [ -n "$db" ] && [ -n "$dt" ] && [ "$dm" -ge 1 ] || return 66
+    kt=$(cat "$dd/keys/session" 2>/dev/null)
+    [ -z "$kt" ] || [ "$dt" = "$kt" ] || return 65
+    [ "$db" = "$(boot_id)" ] || return 65
+    now=$(mono_now) || return 66
+    [ "$now" -lt $((ds + dm)) ] || return 75
+    return 0
+}
+# Generation-bound recovery receipt: boot, token, absolute deadline, reason, clock and the watcher/guest identities.
+# Written before the return starts, so it survives a failed in-place return and the reboot.
+deadline_receipt() { # <control dir> <reason>
+    dd=$1 why=$2
+    now=$(mono_now 2>/dev/null || echo unknown)
+    wp=$(cat "$dd/watcher.pid" 2>/dev/null)
+    wb=unknown
+    [ -z "$wp" ] || wb=$(sed 's/^.*) //' "$P/$wp/stat" 2>/dev/null | awk '$1!="Z"&&$1!="X"{print $20;exit}')
+    xp=$(cat "$dd/xnuhost.pid" 2>/dev/null)
+    xb=unknown
+    [ -z "$xp" ] || xb=$(sed 's/^.*) //' "$P/$xp/stat" 2>/dev/null | awk '$1!="Z"&&$1!="X"{print $20;exit}')
+    {
+        echo "boot=$(boot_id)"
+        echo "token=$(conf "$dd/deadline" token)"
+        echo "start=$(conf "$dd/deadline" start)"
+        echo "max=$(conf "$dd/deadline" max)"
+        echo "end=$now"
+        echo "reason=$why"
+        echo "watcher_pid=${wp:-unknown}"
+        echo "watcher_birth=${wb:-unknown}"
+        echo "xnuhost_pid=${xp:-unknown}"
+        echo "xnuhost_birth=${xb:-unknown}"
+    } > "$dd/deadline.receipt.tmp" 2>/dev/null && mv -f "$dd/deadline.receipt.tmp" "$dd/deadline.receipt" 2>/dev/null
+    return 0
+}
 # "dev:inode:size:mtime" of a file: what root recorded when it staged it.
 file_id() { stat -c '%d:%i:%s:%Y' "$1" 2>/dev/null; }
 
@@ -899,6 +963,41 @@ usb_save() {
 
 # --- INTERNAL MODES --------------------------------------------------------
 case "$MODE" in
+    --deadline-test)
+        # A test root's own clock and boot: the deadline arithmetic, readiness, staleness and receipt, without a phone.
+        [ -n "$T" ] || { echo "--deadline-test: for the tests only"; exit 2; }
+        dfail() { echo "DEADLINE_TEST=FAIL $*"; exit 1; }
+        mkdir -p "$CTL" "$P/sys/kernel/random" "$SESSION" || dfail setup
+        printf '100.00 0.00\n' > "$P/uptime"
+        printf 'boot-a\n' > "$P/sys/kernel/random/boot_id"
+        start=$(deadline_arm "$CTL" 180 tok-1) || dfail arm
+        [ "$start" = 100 ] || dfail "start $start"
+        printf '279.00 0.00\n' > "$P/uptime"
+        deadline_check "$CTL"; [ $? = 0 ] || dfail "279 is not valid"
+        printf 'other\n' > "$CTL/keys/session"
+        deadline_check "$CTL"; [ $? = 65 ] || dfail "a stale session token is not refused"
+        printf 'tok-1\n' > "$CTL/keys/session"
+        deadline_check "$CTL"; [ $? = 0 ] || dfail "the session token was not restored"
+        printf '280.00 0.00\n' > "$P/uptime"
+        deadline_check "$CTL"; [ $? = 75 ] || dfail "280 is not expired"
+        : > "$SESSION/ready"
+        deadline_check "$CTL"; [ $? = 75 ] || dfail "readiness extended the deadline"
+        printf '999.00 0.00\n' > "$P/uptime"
+        deadline_check "$CTL"; [ $? = 75 ] || dfail "late watcher lost the absolute deadline"
+        printf 'boot-b\n' > "$P/sys/kernel/random/boot_id"
+        deadline_check "$CTL"; [ $? = 65 ] || dfail "another boot is not stale"
+        rm -f "$CTL/deadline"
+        deadline_check "$CTL"; [ $? = 66 ] || dfail "missing deadline is not refused"
+        printf 'boot-a\n' > "$P/sys/kernel/random/boot_id"
+        printf '400.00 0.00\n' > "$P/uptime"
+        start=$(deadline_arm "$CTL" 180 tok-2) || dfail rearm
+        [ "$start" = 400 ] || dfail "rearm start $start"
+        deadline_receipt "$CTL" expired
+        [ "$(conf "$CTL/deadline.receipt" boot)" = boot-a ] && [ "$(conf "$CTL/deadline.receipt" token)" = tok-2 ] &&
+            [ "$(conf "$CTL/deadline.receipt" reason)" = expired ] && [ "$(conf "$CTL/deadline.receipt" end)" = 400 ] ||
+            dfail receipt
+        echo DEADLINE_TEST=PASS
+        exit 0 ;;
     --clocks-save|--clocks-tops)
         # The tests' way in (OneiosScriptTest, against a fake sysfs): the same two steps the session takes.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
@@ -1535,6 +1634,89 @@ case "$MODE" in
         done
         exit 0
         ;;
+    --thermal-guard)
+        # Independent emergency safety, outside xnuhost's namespace and cgroup. It never writes clocks, trips, governors
+        # or SELinux; it reads the verified junction/auxiliary sensors every second and requests the normal return on
+        # the prior SM8850 emergency envelope, or on lost/stale/foreign-boot sensor data. The deadline is unchanged:
+        # this is a safety trigger, not a performance policy and not an extension.
+        [ -n "$T" ] || [ "$(id -u 2>/dev/null)" = 0 ] || { echo "thermal guard: not root"; exit 2; }
+        tg_fault() {
+            why=$1 det=$2
+            tb=$(boot_id)
+            tt=$(conf "$CTL/deadline" token)
+            {
+                echo "boot=${tb:-unknown}"
+                echo "token=${tt:-unknown}"
+                echo "uptime=$(mono_now 2>/dev/null || echo unknown)"
+                echo "reason=$why"
+                echo "detail=$det"
+            } > "$CTL/thermal.fault.tmp" 2>/dev/null && mv -f "$CTL/thermal.fault.tmp" "$CTL/thermal.fault" 2>/dev/null
+            printf 'thermal: %s %s\n' "$why" "$det" > "$SESSION/return.request" 2>/dev/null
+            echo "THERMAL_FAULT=$why $det"
+            exit 0
+        }
+        tg_read() { # <file>: a single unsigned value, no symlink, no second line
+            [ -f "$1" ] && [ ! -L "$1" ] || return 1
+            v=$(cat "$1" 2>/dev/null) || return 1
+            case "$v" in ''|*[!0-9]*) return 1 ;; esac
+            [ "${#v}" -le 7 ] || return 1
+            printf '%s\n' "$v"
+        }
+        tboot=$(boot_id); [ -n "$tboot" ] || exit 3
+        tok=$(conf "$CTL/deadline" token)
+        [ -n "$tok" ] || tg_fault token_missing "no deadline token"
+        miss=0
+        say_once=1
+        while :; do
+            case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned) exit 0 ;; esac
+            [ "$(boot_id)" = "$tboot" ] || tg_fault boot_changed "guard boot $tboot"
+            cpu=0 gpu=0 ddr=0; cpu_n=0; gpu_n=0; ddr_n=0; bad=0
+            for z in "$T"/sys/class/thermal/thermal_zone[0-9]*; do
+                [ -d "$z" ] || continue
+                typ=$(cat "$z/type" 2>/dev/null) || { bad=1; continue; }
+                case "$typ" in cpu-hw-trip-*) continue ;; esac
+                case "$typ" in
+                    cpu-*|cpuss-*) grp=cpu ;;
+                    gpuss-*) grp=gpu ;;
+                    ddr) grp=ddr ;;
+                    xo-therm) continue ;;
+                    *) continue ;;
+                esac
+                raw=$(tg_read "$z/temp") || { bad=1; continue; }
+                [ "$raw" -ge 1 ] && [ "$raw" -le 200000 ] || { bad=1; continue; }
+                case "$grp" in
+                    cpu) cpu_n=$((cpu_n+1)); [ "$raw" -le "$cpu" ] || cpu=$raw ;;
+                    gpu) gpu_n=$((gpu_n+1)); [ "$raw" -le "$gpu" ] || gpu=$raw ;;
+                    ddr) ddr_n=$((ddr_n+1)); [ "$raw" -le "$ddr" ] || ddr=$raw ;;
+                esac
+            done
+            bat=$(tg_read "$T/sys/class/power_supply/battery/temp") || bad=1
+            lrp=$(tg_read "$T/sys/class/power_supply/battery/lrp") || bad=1
+            ap=$(tg_read "$T/sys/class/sec/sec-ap-thermistor/temperature") || bad=1
+            if [ "$bad" != 0 ] || [ "$cpu_n" = 0 ] || [ "$gpu_n" = 0 ] || [ "$ddr_n" = 0 ] ||
+                [ "${bat:-0}" -lt 1 ] || [ "${bat:-0}" -gt 1200 ] ||
+                [ "${lrp:-0}" -lt 1 ] || [ "${lrp:-0}" -gt 1200 ] ||
+                [ "${ap:-0}" -lt 1 ] || [ "${ap:-0}" -gt 1200 ]; then
+                miss=$((miss+1))
+                [ "$miss" -lt 3 ] || tg_fault sensor_stale "misses=$miss cpu=$cpu_n gpu=$gpu_n ddr=$ddr_n bat=${bat:-?} lrp=${lrp:-?} ap=${ap:-?}"
+                sleep 1
+                continue
+            fi
+            if [ "$say_once" = 1 ]; then
+                echo "guard: boot $tboot token $tok cpu_mC=$cpu gpu_mC=$gpu ddr_mC=$ddr bat_dC=$bat lrp_dC=$lrp ap_dC=$ap (emergency 90000/95000/95000/480/500/700)"
+                say_once=0
+            fi
+            crossed=
+            [ "$cpu" -lt 90000 ] || crossed="${crossed}cpu,"
+            [ "$gpu" -lt 95000 ] || crossed="${crossed}gpu,"
+            [ "$ddr" -lt 95000 ] || crossed="${crossed}ddr,"
+            [ "$bat" -lt 480 ] || crossed="${crossed}bat,"
+            [ "$lrp" -lt 500 ] || crossed="${crossed}lrp,"
+            [ "$ap" -lt 700 ] || crossed="${crossed}board_ap,"
+            [ -z "$crossed" ] || tg_fault emergency "crossed=${crossed%,} cpu_mC=$cpu gpu_mC=$gpu ddr_mC=$ddr bat_dC=$bat lrp_dC=$lrp ap_dC=$ap"
+            miss=0
+            sleep 1
+        done ;;
     --watch)
         # The way back, armed before One UI's zygote stops. A One UI-side
         # process: init's mount namespace, its own session (setsid), the root
@@ -1548,6 +1730,11 @@ case "$MODE" in
         out_of_the_way
         MAX="${ONEIOS_RETURN_MAX:-600}"
         case "$MAX" in ''|*[!0-9]*) MAX=600 ;; esac
+        # The qualification cap the switch armed (config/session.max; 0 = none). The watcher enforces it from the
+        # kernel's uptime, whatever the guest reports and whether or not a PC is attached.
+        DMAX=$(cat "$STAGE/config/session.max" 2>/dev/null)
+        case "$DMAX" in ''|*[!0-9]*) DMAX=0 ;; esac
+        [ "$DMAX" -le 86400 ] || DMAX=0
         awake() { echo oneios_session 2>/dev/null > "$T/sys/power/wake_lock"; }
         SCREEN=""
         go() {
@@ -1571,6 +1758,12 @@ case "$MODE" in
         t=0
         while [ "$(cat "$CTL/state" 2>/dev/null)" = starting ]; do
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked before xnuhost started ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
+            drc=0; deadline_check "$CTL" || drc=$?
+            if [ "$DMAX" -gt 0 ] && { [ "$drc" = 75 ] || [ "$drc" = 65 ] || { [ "$drc" = 66 ] && [ $t -ge 15 ]; }; }; then
+                SCREEN="the session deadline ${DMAX}s was reached before iOS was ready"
+                deadline_receipt "$CTL" "deadline-$drc"
+                go "the session deadline ${DMAX}s was reached before the guest became ready"
+            fi
             [ $t -lt 60 ] || { SCREEN="iOS did not start within 60 s"; go "the switch did not start xnuhost within 60 s"; }
             sleep 1; t=$((t + 1))
         done
@@ -1591,6 +1784,16 @@ case "$MODE" in
             case "$(cat "$CTL/state" 2>/dev/null)" in
                 returning|returned) echo "$(date '+%F %T') watcher: a return is under way or done; nothing to do"; exit 0 ;;
             esac
+            drc=0; deadline_check "$CTL" || drc=$?
+            if [ "$DMAX" -gt 0 ] && [ "$drc" != 0 ]; then
+                case "$drc" in
+                    75) SCREEN="the session deadline ${DMAX}s was reached" ;;
+                    65) SCREEN="the session deadline belongs to another boot" ;;
+                    *) SCREEN="the session deadline is missing or unreadable" ;;
+                esac
+                deadline_receipt "$CTL" "deadline-$drc"
+                go "session deadline: $SCREEN (config/session.max ${DMAX}s)"
+            fi
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
             if ! { [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ]; }; then
                 # How it ended (the inner shell's record) and what the host saw of it, before anything else.
@@ -1769,8 +1972,15 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 # The session mode ("THE SESSION MODE" above): hosted adds nothing here; takeover asks the staged xnuhost.
 session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
+# The qualification cap: device-side, fixed before the framework stops, never extended. 0 keeps an ordinary session
+# unbounded as upstream had it; a positive value is the maximum live-session duration.
+SMAX="${ONEIOS_SESSION_MAX:-0}"
+[ -f "$STAGE/config/session.max" ] && SMAX=$(cat "$STAGE/config/session.max" 2>/dev/null)
+case "$SMAX" in ''|*[!0-9]*) refuse "session.max is not a number" ;; esac
+[ "$SMAX" -le 86400 ] || refuse "session.max is over 86400 s"
+[ "$(getenforce 2>/dev/null)" = Enforcing ] || refuse "SELinux is not Enforcing"
 
-echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
+echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null), deadline ${SMAX}s)"
 if [ "$MODE" = --check ]; then
     echo "PREFLIGHT OK"
     exit 0
@@ -1866,6 +2076,25 @@ if [ -n "$armed" ]; then
     echo failed > "$CTL/state"
     $SH "$STAGE/oneios_return.sh" switch-not-armed
     exit 4
+fi
+if [ "$SMAX" -gt 0 ]; then
+    DSTART=$(deadline_arm "$CTL" "$SMAX" "$KTOK") || {
+        echo "!!! The session deadline could not be armed: One UI was not stopped, nothing was changed"
+        echo failed > "$CTL/state"
+        $SH "$STAGE/oneios_return.sh" deadline-not-armed
+        exit 4
+    }
+    echo "Session deadline armed: ${SMAX}s from uptime ${DSTART}s (boot $(boot_id), token $KTOK); it is device-side and is not extended"
+    setsid $SH "$SELF" --thermal-guard </dev/null >>"$STAGE/thermal.log" 2>&1 &
+    echo $! > "$CTL/thermal.pid"
+    sleep 0.2
+    kill -0 "$(cat "$CTL/thermal.pid")" 2>/dev/null || {
+        echo "!!! The independent thermal guard did not start: One UI was not stopped, nothing was changed"
+        echo failed > "$CTL/state"
+        $SH "$STAGE/oneios_return.sh" thermal-guard-not-started
+        exit 4
+    }
+    echo "Thermal guard armed: pid $(cat "$CTL/thermal.pid"), emergency limits 90/95/95 C junction, 48/50/70 C battery/LRP/AP"
 fi
 echo "Return to One UI: hold Volume Up + Volume Down for 3 s (key devices: $(echo $KDEVS)); watcher $(cat "$CTL/watcher.pid"), key readers $(tr '\n' ' ' < "$CTL/keys/pids")"
 echo "If that does nothing: hold Power + Volume Down until the phone restarts (about 7 s). It restarts into One UI."
