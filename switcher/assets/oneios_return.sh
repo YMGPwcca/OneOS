@@ -145,6 +145,7 @@ failsafe() {
     say "FAILSAFE: $* - rebooting into One UI instead"
     echo "failsafe $(date +%s) $*" > "$S/return.outcome"
     [ ! -f "$CTL/deadline.receipt" ] || echo "result=failsafe $(cat "$S/return.outcome")" >> "$CTL/deadline.receipt" 2>/dev/null
+    sync_bounded
     do_reboot oneios-inplace-failsafe
 }
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;
@@ -1028,6 +1029,7 @@ end_helper "$CTL/feeder.pid" --feed
 end_helper "$CTL/thermal.pid" --thermal-guard
 echo "inplace $(date +%s) $(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" > "$S/return.outcome"
 [ ! -f "$CTL/deadline.receipt" ] || echo "result=inplace $(cat "$S/return.outcome")" >> "$CTL/deadline.receipt" 2>/dev/null
+sync_bounded
 finished
 say "One UI restored in place ($(getenforce 2>/dev/null))."
 # Last: whoever waits for this state finds everything above done.
