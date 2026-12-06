@@ -158,6 +158,19 @@ it ("hardware diagnostics only", in the app and in the root script); this fork k
 What was taken from that fork and what was not, with the reasons: OneiOS `docs/s26.md` and `docs/forks.md`. Nothing
 here was run on an S26 Ultra.
 
+**Upstream-first integration (2026-12-06).** The S26 Ultra port no longer carries the fork's performance runtime or
+its root-only Framework-takeover scripts. This app is `akshaynexus/OneOS` `oneios` at `eccc7c93` (branch
+`integration/sm8850-upstream`), and the OneiOS side is `akshaynexus/OneiOS` `main` at `a172c308` (branch
+`integration/sm8850-upstream`): the S26 Ultra is the `galaxy-s26-ultra` row of OneiOS's host table (takeover
+allowed, `ONEIOS_BRIGHT_MAX=2300`, `ONEIOS_AUDIO_PROBE_PREFILL=1`), and the switch has no S26-specific code of its
+own. The qualification session stages `session-mode=takeover`, `display=drm` and `hz=60` in the image's
+`xnuhost.conf` (the DRM/KMS path; the display helper is skipped because xnuhost is DRM master), so the fork's
+AHardwareBuffer presentation path is not in the execution path. The watchdog caveat above stands: the hand-off and
+the in-place return were not qualified on an S26 Ultra, so the deployment transaction keeps the return's failsafe
+(the reboot into One UI) and the bounded deadline, and stops on any failed gate instead of extending the session. The
+exact pins, the dirty-build delta and the remaining S26-only unknowns are in OneiOS
+`docs/sm8850-upstream-integration.md`. Host-tested only; nothing in this paragraph was run on an S26 Ultra.
+
 **Offered since OneiOS issue 100** (2026-11-29; "No ios page on newest oneos version (0.5.101)" on a Galaxy S25+):
 the S26 Ultra (`s-ultra-8850`) and the Galaxy S25 Ultra (`s-ultra-8750`, SM-S938, pa3q), S25+ (`s-plus-8750`,
 SM-S936, pa2q) and S25 (`s-8750`, SM-S931, pa1q; all SM8750) had profiles and OneiOS host rows (`galaxy-s26-ultra`,
