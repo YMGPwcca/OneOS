@@ -355,6 +355,118 @@ static void stock_predictive_quota_replay(void)
     CHECK(drops == 4);
 }
 
+static enum oneios_thermal_result stock_tick_v2_raw(
+    struct fixture *x, uint64_t seq, uint64_t ms, int cpu, int gpu,
+    int battery, int lrp, int board, int sev)
+{
+    struct oneios_thermal_sample raw = sample(seq, cpu);
+    raw.ms = ms;
+    raw.gpu_mc = gpu;
+    raw.battery_dc = battery;
+    raw.lrp_dc = lrp;
+    raw.board_ap_dc = board;
+    struct oneios_thermal_native_sample native = {id, seq, ms, sev};
+    x->now = ms;
+    return oneios_thermal_controller_tick_stock(&x->c, &raw, sev < 0 ? NULL : &native);
+}
+
+/* A stricter raw auxiliary cap must win over the graduated floor. */
+static void stock_v2_auxiliary_precedence(void)
+{
+    static const unsigned limits[][4] = {
+        {340,370,450,40}, {370,400,500,28}, {400,430,550,18},
+        {420,450,600,12}, {440,470,650,10}
+    };
+    for (unsigned i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        for (unsigned field = 0; field < 3; field++) {
+            struct fixture x;
+            setup_stock_v2(&x);
+            x.g.cpu_pct = 50; x.c.policy.cpu_pct = 50;
+            struct oneios_thermal_sample raw = sample(1, 70200);
+            raw.gpu_mc = 40000;
+            raw.battery_dc = field == 0 ? (int)limits[i][0] : 300;
+            raw.lrp_dc = field == 1 ? (int)limits[i][1] : 300;
+            raw.board_ap_dc = field == 2 ? (int)limits[i][2] : 400;
+            struct oneios_thermal_native_sample native = {id, 1, raw.ms, 0};
+            x.now = raw.ms;
+            CHECK(oneios_thermal_controller_tick_stock(&x.c, &raw, &native) == ONEIOS_THERMAL_RUNNING);
+            CHECK((unsigned)x.g.cpu_pct == (limits[i][3] < 40 ? limits[i][3] : 40));
+
+            /* The same auxiliary ceiling must apply to a predictive cut. */
+            setup_stock_v2(&x);
+            x.g.cpu_pct = 70; x.c.policy.cpu_pct = 70;
+            CHECK(stock_tick_v2_raw(&x, 1, 1000, 64000, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+            CHECK(stock_tick_v2_raw(&x, 2, 1100, 68000, 40000,
+                  field == 0 ? (int)limits[i][0] : 300,
+                  field == 1 ? (int)limits[i][1] : 300,
+                  field == 2 ? (int)limits[i][2] : 400, 0) == ONEIOS_THERMAL_RUNNING);
+            CHECK((unsigned)x.g.cpu_pct == (limits[i][3] < 50 ? limits[i][3] : 50));
+        }
+    }
+}
+
+static void stock_v2_hard_precedence(void)
+{
+    for (unsigned gpu = 0; gpu < 2; gpu++) {
+        struct fixture x; setup_stock_v2(&x);
+        x.g.cpu_pct = 50; x.c.policy.cpu_pct = 50;
+        struct oneios_thermal_sample raw = sample(1, 70200);
+        raw.gpu_mc = gpu ? 82000 : 40000;
+        raw.ddr_mc = gpu ? 40000 : 82000;
+        raw.board_ap_dc = 400;
+        struct oneios_thermal_native_sample native = {id, 1, raw.ms, 0};
+        x.now = raw.ms;
+        CHECK(oneios_thermal_controller_tick_stock(&x.c, &raw, &native) == ONEIOS_THERMAL_RUNNING);
+        CHECK(x.g.cpu_pct == 10 && x.c.policy.hard && !x.c.paused);
+    }
+
+    /* Hard latch remains hard while any junction is still above 70 C. */
+    struct fixture x; setup_stock_v2(&x);
+    x.g.cpu_pct = 50; x.c.policy.cpu_pct = 50;
+    CHECK(stock_tick_v2_raw(&x, 1, 1000, 70200, 82000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && x.c.policy.hard);
+    CHECK(stock_tick_v2_raw(&x, 2, 2000, 70200, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 10 && x.c.policy.hard);
+    CHECK(stock_tick_v2_raw(&x, 3, 3000, 68000, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(!x.c.policy.hard && x.g.cpu_pct == 10);
+}
+
+static void stock_v2_floor_and_no_raise(void)
+{
+    static const struct { unsigned current, expected; } cases[] = {
+        {20, 10}, {25, 25}, {26, 25}, {30, 25}, {34, 25},
+        {35, 25}, {36, 26}, {40, 30}, {50, 40}
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        struct fixture x; setup_stock_v2(&x);
+        x.g.cpu_pct = cases[i].current; x.c.policy.cpu_pct = cases[i].current;
+        CHECK(stock_tick_v2_raw(&x, 1, 1000, 70200, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+        CHECK(x.g.cpu_pct == cases[i].expected);
+    }
+}
+
+/* v2 must inherit v1's two-sample slope filter; a single spike is filtered,
+ * while two consecutive rises may reduce gradually. */
+static void stock_v2_predictive_filter(void)
+{
+    struct fixture x; setup_stock_v2(&x);
+    x.g.cpu_pct = 70; x.c.policy.cpu_pct = 70;
+    CHECK(stock_tick_v2_raw(&x, 1, 1000, 60000, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(stock_tick_v2_raw(&x, 2, 1100, 64000, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 70 && x.c.stock_rise_streak == 1);
+    CHECK(stock_tick_v2_raw(&x, 3, 1200, 68000, 40000, 300, 300, 400, 0) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 50 && x.c.stock_rise_streak >= 2);
+
+    setup_stock_v2(&x);
+    x.g.cpu_pct = 30; x.c.policy.cpu_pct = 30;
+    CHECK(stock_tick_v2_raw(&x, 1, 1000, 70200, 40000, 300, 300, 400, -1) == ONEIOS_THERMAL_RUNNING);
+    CHECK(x.g.cpu_pct == 20); /* missing HAL telemetry cannot restore a floor */
+    setup_stock_v2(&x);
+    x.g.cpu_pct = 50; x.c.policy.cpu_pct = 50;
+    CHECK(stock_tick_v2_raw(&x, 1, 1000, 70200, 40000, 300, 300, 400, 4) == ONEIOS_THERMAL_PAUSED);
+    CHECK(x.g.cpu_pct == 10 && x.c.paused);
+}
+
 /* interactive-v2 keeps the 70C target but reduces measured demand in
  * graduated steps instead of synchronizing every vCPU into 10% at the first
  * sample at or above 70C. The v1 measured cut remains the negative control. */
@@ -596,6 +708,10 @@ int main(int argc, char **argv)
     failure_paths(); refusal_and_missing();
     stock_native_and_raw(); stock_predictive_quota_replay(); stock_interactive_policy();
     stock_graduated_policy();
+    stock_v2_auxiliary_precedence();
+    stock_v2_hard_precedence();
+    stock_v2_floor_and_no_raise();
+    stock_v2_predictive_filter();
     stock_observed_predictive_replay();
     stock_target_and_spike(); stock_identity_and_refusal();
     printf("THERMAL_CONTROLLER=PASS checks=%u DEVICE_ACCESS=NONE\n", checks);

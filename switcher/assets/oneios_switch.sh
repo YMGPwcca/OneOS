@@ -631,6 +631,7 @@ sf_present_collector() { # <launch token> <watchdog generation>
         "$sft" "$(boot_id)" "$sfg" "$$" >> "$sfout"
     printf 'SF_SEMANTICS=raw_desired_actual_ready_ns;unique_actual_is_not_guest_frame;compositor_posts_are_not_physical_fps\n' >> "$sfout"
     sf_reason=state_ended
+    sf_last_candidates=
     sf_i=0
     while [ "$sf_i" -lt 300 ]; do
         sf_i=$((sf_i + 1))
@@ -642,14 +643,48 @@ sf_present_collector() { # <launch token> <watchdog generation>
         [ "$sf_now" -le "$((sflimit + 5))" ] || { sf_reason=deadline; break; }
         sf_list=$(timeout 3 dumpsys SurfaceFlinger --list 2>&1)
         sf_list_rc=$?
-        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(OneiOS display( ?\(BLAST\))?(#[0-9]+)?) z=-?[0-9]+\}$/\1/')
-        sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display ?\(BLAST\)(#[0-9]+)?$')
-        sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
-        if [ "$sf_count" = 0 ]; then
-            sf_layer=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display(#[0-9]+)?$')
-            sf_count=$(printf '%s\n' "$sf_layer" | grep -c .)
+        sf_names=$(printf '%s\n' "$sf_list" | sed -E 's/^RequestedLayerState\{(.*) z=-?[0-9]+\}$/\1/')
+        # BEGIN SF_AHB_LAYER_SELECTION
+        # Prefer the AHB helper's buffer-bearing child. The parent layer is
+        # only a fallback and its empty FrameTracker rows are not AHB proof.
+        sf_child=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS write-only frame( ?\(BLAST\))?(#[0-9]+)?$')
+        sf_child_count=$(printf '%s\n' "$sf_child" | grep -c .)
+        sf_parent=$(printf '%s\n' "$sf_names" | grep -E '^OneiOS display( ?\(BLAST\))?(#[0-9]+)?$')
+        sf_parent_count=$(printf '%s\n' "$sf_parent" | grep -c .)
+        sf_layer=
+        sf_selection=none
+        sf_count=0
+        if [ "$sf_child_count" -eq 1 ]; then
+            sf_layer=$sf_child
+            sf_selection=ahb_child
+            sf_count=1
+        elif [ "$sf_child_count" -gt 1 ]; then
+            sf_selection=ambiguous_ahb_child
+            sf_count=$sf_child_count
+        elif [ "$sf_parent_count" -eq 1 ]; then
+            sf_layer=$sf_parent
+            sf_selection=parent_fallback
+            sf_count=1
+        elif [ "$sf_parent_count" -gt 1 ]; then
+            sf_selection=ambiguous_parent
+            sf_count=$sf_parent_count
         fi
-        printf 'SF_PROBE mono_s=%s list_rc=%s exact_matches=%s\n' "$sf_now" "$sf_list_rc" "$sf_count" >> "$sfout"
+        # END SF_AHB_LAYER_SELECTION
+        sf_candidates=$(printf '%s\n' "$sf_list" | grep -iF 'oneios' | head -n 16 | cut -c 1-240)
+        if [ "$sf_candidates" != "$sf_last_candidates" ]; then
+            if [ -n "$sf_candidates" ]; then
+                printf '%s\n' "$sf_candidates" | sed 's/^/SF_LAYER_CANDIDATE /' >> "$sfout"
+            else
+                printf 'SF_LAYER_CANDIDATE NONE\n' >> "$sfout"
+            fi
+            sf_last_candidates=$sf_candidates
+        fi
+        printf 'SF_PROBE mono_s=%s list_rc=%s exact_matches=%s child_matches=%s parent_matches=%s selection=%s\n' \
+            "$sf_now" "$sf_list_rc" "$sf_count" "$sf_child_count" "$sf_parent_count" "$sf_selection" >> "$sfout"
+        if [ "$sf_selection" = parent_fallback ]; then
+            printf 'SF_UNAVAILABLE reason=ahb_child_not_found rc=%s exact_matches=%s parent_layer=%s\n' \
+                "$sf_list_rc" "$sf_parent_count" "$sf_layer" >> "$sfout"
+        fi
         if [ "$sf_list_rc" = 0 ] && [ "$sf_count" = 1 ]; then
             sftmp=$(mktemp "$sfdir/.sf-latency.XXXXXX") || { sf_reason=tempfile_failed; break; }
             printf 'SF_BEGIN mono_s=%s layer=%s\n' "$sf_now" "$sf_layer" >> "$sfout"

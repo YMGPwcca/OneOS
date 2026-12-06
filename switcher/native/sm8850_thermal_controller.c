@@ -283,6 +283,13 @@ static enum oneios_thermal_action stock_adjust(
         return ONEIOS_THERMAL_QUIESCE;
     }
     unsigned limit = sev < 0 ? c->groups->cpu_pct : budgets[sev];
+    unsigned aux = auxiliary(s);
+    limit = min_u(limit, aux);
+
+    /* The raw policy has already applied severe, hard, and auxiliary
+     * reductions. Those are authoritative safety states: a graduated CPU
+     * floor must never raise their result. */
+    if (next->hard || next->paused) return action;
     /* Stock CPU target is 70C, not a fixed 40% duty cap. The baseline
      * policy reduces to 10% immediately at target or on a rapid approach.
      * The opt-in interactive candidate keeps the same measured 70C target
@@ -304,7 +311,7 @@ static enum oneios_thermal_action stock_adjust(
             uint64_t dt = s->ms - c->last.ms;
             uint64_t rise = (uint64_t)(s->cpu_mc - c->last.cpu_mc);
             bool projected = dt && (uint64_t)s->cpu_mc + rise * 500 / dt >= 70000;
-            if (c->stock_interactive) {
+            if (c->stock_interactive || c->stock_graduated) {
                 c->stock_rise_streak = min_u(c->stock_rise_streak + 1, 8);
                 approaching = c->stock_rise_streak >= 2 && s->cpu_mc >= 62000 &&
                     dt >= 50 && rise * 1000 >= 2000 * dt && projected;
@@ -312,7 +319,9 @@ static enum oneios_thermal_action stock_adjust(
                 approaching = s->cpu_mc >= 60000 && dt >= 50 &&
                     rise * 1000 >= 5000 * dt && projected;
             }
-        } else if (c->stock_interactive) c->stock_rise_streak = 0;
+        } else if (c->stock_interactive || c->stock_graduated) {
+            c->stock_rise_streak = 0;
+        }
         if (s->cpu_mc >= 70000 || approaching) {
             unsigned cap = 10;
             if (c->stock_graduated) {
@@ -324,16 +333,19 @@ static enum oneios_thermal_action stock_adjust(
                     /* Reduce measured demand in steps, but never synchronize
                      * every vCPU and dependency into the 10% quota while the
                      * junction is only just at the 70C target. */
-                    cap = c->groups->cpu_pct > 25 ? c->groups->cpu_pct - 10 : 25;
+                    cap = max_u(25, c->groups->cpu_pct > 25 ? c->groups->cpu_pct - 10 : 25);
                 } else {
                     unsigned current = c->groups->cpu_pct;
                     cap = current > 50 ? current - min_u(20, current - 50) : 50;
                 }
                 /* The generic raw policy can be more aggressive than the
                  * graduated measured step. Do not let it pull the group below
-                 * this measured floor; emergency and native paths already
-                 * returned above. */
-                if (c->groups->cpu_pct >= cap && next->cpu_pct < cap)
+                 * this measured cap, but never restore a quota above a
+                 * stricter auxiliary/native/raw safety limit and never raise
+                 * an already-lower quota merely to reach the floor. Unknown
+                 * native telemetry allows tightening, never recovery. */
+                cap = min_u(cap, aux);
+                if (sev >= 0 && c->groups->cpu_pct >= cap && next->cpu_pct < cap)
                     next->cpu_pct = cap;
             } else if (c->stock_interactive && s->cpu_mc < 70000) {
                 unsigned current = c->groups->cpu_pct;
