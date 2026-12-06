@@ -622,16 +622,49 @@ do_kbclean() {
     say "@@OK kbclean"
 }
 
-# kernel.kc's manifest entry (its size and SHA-256) rewritten from stdin to
-# stdout; only those two lines change. Exit 1 when the entry is not as
-# expected, so nothing is activated from a manifest of another shape.
-manifest_rekernel() { # <size> <sha256>
-    awk -v s="$1" -v h="$2" '
-        /"path": *"kernel\.kc",/ { kc = 1 }
-        kc == 1 && /"size": *[0-9]+,/ { sub(/"size": *[0-9]+,/, "\"size\": " s ","); kc = 2 }
-        kc == 2 && /"sha256": *"[0-9a-f]+",/ { sub(/"sha256": *"[0-9a-f]+",/, "\"sha256\": \"" h "\","); kc = 3 }
-        { print }
-        END { exit(kc == 3 ? 0 : 1) }
+# The manifest entries of kernel.kc and its optional kernel.kc.hashes sidecar
+# (size and SHA-256) rewritten from stdin to stdout; every other line and field
+# is preserved. The sidecar entry is optional, but when present it must have
+# exactly one size and SHA-256 like kernel.kc. Exit 1 for a manifest of another
+# shape, so nothing is activated from it.
+manifest_rekernel() { # <kernel-size> <kernel-sha256> <hashes-size> <hashes-sha256>
+    awk -v ksize="$1" -v ksha="$2" -v hsize="$3" -v hsha="$4" '
+        function close_entry() {
+            if (cur == "kernel" && !(ks && kh)) bad = 1
+            if (cur == "hashes" && !(hs && hh)) bad = 1
+            cur = ""
+        }
+        {
+            line = $0
+            if (line ~ /"path":[[:space:]]*"kernel\.kc\.hashes",?/) {
+                close_entry()
+                hcount++; cur = "hashes"; hs = 0; hh = 0
+            } else if (line ~ /"path":[[:space:]]*"kernel\.kc",?/) {
+                close_entry()
+                kcount++; cur = "kernel"; ks = 0; kh = 0
+            }
+            if (cur == "kernel") {
+                if (!ks && line ~ /"size":[[:space:]]*[0-9]+,/) {
+                    sub(/"size":[[:space:]]*[0-9]+,/, "\"size\": " ksize ","); ks = 1
+                }
+                if (!kh && line ~ /"sha256":[[:space:]]*"[0-9a-f]+",/) {
+                    sub(/"sha256":[[:space:]]*"[0-9a-f]+",/, "\"sha256\": \"" ksha "\","); kh = 1
+                }
+            } else if (cur == "hashes") {
+                if (!hs && line ~ /"size":[[:space:]]*[0-9]+,/) {
+                    sub(/"size":[[:space:]]*[0-9]+,/, "\"size\": " hsize ","); hs = 1
+                }
+                if (!hh && line ~ /"sha256":[[:space:]]*"[0-9a-f]+",/) {
+                    sub(/"sha256":[[:space:]]*"[0-9a-f]+",/, "\"sha256\": \"" hsha "\","); hh = 1
+                }
+            }
+            print
+            if (line ~ /^[[:space:]]*}[[:space:]]*,?[[:space:]]*$/) close_entry()
+        }
+        END {
+            close_entry()
+            exit(bad || kcount != 1 || hcount > 1 ? 1 : 0)
+        }
     '
 }
 
@@ -734,6 +767,10 @@ kc_activate() { # <dir> <kc-sha256> <build-id>: <dir>'s kernel.kc + hashes becom
     [ -d "$STAGE/image" ] && mine "$STAGE/image" || { echo "no iOS image set is staged"; return 1; }
     newbytes=$(stat -c %s "$src/kernel.kc" 2>/dev/null)
     is_dec "$newbytes" || { echo "could not read the built kernel.kc"; return 1; }
+    hbytes=$(stat -c %s "$src/kernel.kc.hashes" 2>/dev/null)
+    is_dec "$hbytes" || { echo "could not read the built kernel.kc.hashes"; return 1; }
+    hsha=$(sha "$src/kernel.kc.hashes")
+    is_hex64 "$hsha" || { echo "could not hash the built kernel.kc.hashes"; return 1; }
     # All rewrites land in a scratch folder first, checked before anything
     # moves: nothing half-written ever sits in the image or beside its lists
     # (a stray file there fails the switch's preflight). Every intermediate
@@ -741,14 +778,17 @@ kc_activate() { # <dir> <kc-sha256> <build-id>: <dir>'s kernel.kc + hashes becom
     # half-updated.
     tmp="$src/tmp"
     rm -rf "$tmp" && mkdir "$tmp" && own "$tmp" 0700 || { echo "could not make $tmp"; return 1; }
-    manifest_rekernel "$newbytes" "$kc" < "$STAGE/image/manifest.json" > "$tmp/manifest.json" ||
-        { echo "manifest.json has no kernel.kc entry as expected: stage the image set again"; return 1; }
+    manifest_rekernel "$newbytes" "$kc" "$hbytes" "$hsha" < "$STAGE/image/manifest.json" > "$tmp/manifest.json" ||
+        { echo "manifest.json has no usable kernel.kc entry as expected: stage the image set again"; return 1; }
     grep -Fq "\"sha256\": \"$kc\"" "$tmp/manifest.json" ||
         { echo "the rewritten manifest.json does not name $kc"; return 1; }
+    if awk '/"path": *"kernel\.kc\.hashes"/ { found = 1 } END { exit !found }' "$tmp/manifest.json"; then
+        grep -Fq "\"sha256\": \"$hsha\"" "$tmp/manifest.json" ||
+            { echo "the rewritten manifest.json does not name the hashes sidecar $hsha"; return 1; }
+    fi
     mfsha=$(sha "$tmp/manifest.json")
     list_resha kernel.kc "$kc" < "$STAGE/image.sha256" > "$tmp/image.sha256" ||
         { echo "image.sha256 names kernel.kc no or twice: stage the image set again"; return 1; }
-    hsha=$(sha "$src/kernel.kc.hashes")
     list_resha kernel.kc.hashes "$hsha" < "$tmp/image.sha256" > "$tmp/image.sha256.2" &&
         mv -f "$tmp/image.sha256.2" "$tmp/image.sha256" ||
         { echo "image.sha256 names kernel.kc.hashes no or twice: stage the image set again"; return 1; }
