@@ -141,10 +141,28 @@ do_reboot() { # <reason word>
     echo b > "$P/sysrq-trigger" 2>/dev/null
     exit 1
 }
+receipt_note() { # <file> <key> <value>: one canonical key, replaced in place
+    f=$1 k=$2 v=$3
+    [ -f "$f" ] || return 0
+    tmp=$f.tmp
+    : > "$tmp" || return 1
+    seen=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "$k="*) [ "$seen" = 1 ] || { printf '%s=%s\n' "$k" "$v" >> "$tmp"; seen=1; } ;;
+            *) printf '%s\n' "$line" >> "$tmp" ;;
+        esac
+    done < "$f"
+    [ "$seen" = 1 ] || printf '%s=%s\n' "$k" "$v" >> "$tmp"
+    mv -f "$tmp" "$f"
+}
 failsafe() {
     say "FAILSAFE: $* - rebooting into One UI instead"
     echo "failsafe $(date +%s) $*" > "$S/return.outcome"
-    [ ! -f "$CTL/deadline.receipt" ] || echo "result=failsafe $(cat "$S/return.outcome")" >> "$CTL/deadline.receipt" 2>/dev/null
+    if [ -f "$CTL/deadline.receipt" ]; then
+        receipt_note "$CTL/deadline.receipt" result failsafe
+        receipt_note "$CTL/deadline.receipt" outcome "$(cat "$S/return.outcome")"
+    fi
     sync_bounded
     do_reboot oneios-inplace-failsafe
 }
@@ -1028,7 +1046,10 @@ usb_rearm
 end_helper "$CTL/feeder.pid" --feed
 end_helper "$CTL/thermal.pid" --thermal-guard
 echo "inplace $(date +%s) $(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" > "$S/return.outcome"
-[ ! -f "$CTL/deadline.receipt" ] || echo "result=inplace $(cat "$S/return.outcome")" >> "$CTL/deadline.receipt" 2>/dev/null
+if [ -f "$CTL/deadline.receipt" ]; then
+    receipt_note "$CTL/deadline.receipt" result inplace
+    receipt_note "$CTL/deadline.receipt" outcome "$(cat "$S/return.outcome")"
+fi
 sync_bounded
 finished
 say "One UI restored in place ($(getenforce 2>/dev/null))."

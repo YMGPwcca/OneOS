@@ -1808,6 +1808,10 @@ case "$MODE" in
         SCREEN=""
         go() {
             echo "$(date '+%F %T') watcher: $*; returning to One UI"
+            # Every normal operator return has the same complete, session-bound receipt as a deadline/thermal return.
+            if [ ! -f "$CTL/deadline.receipt" ] && [ -f "$CTL/deadline" ]; then
+                deadline_receipt "$CTL" operator-return
+            fi
             # The boot screen, while it is still up, says so (and why, in
             # $SCREEN) until the return ends it.
             screen title 'Returning to One UI'
