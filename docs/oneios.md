@@ -160,8 +160,9 @@ here was run on an S26 Ultra.
 
 **Upstream-first integration (2026-12-06).** The S26 Ultra port no longer carries the fork's performance runtime or
 its root-only Framework-takeover scripts. This app is `akshaynexus/OneOS` `oneios` at `eccc7c93` (branch
-`integration/sm8850-upstream`), and the OneiOS side is `akshaynexus/OneiOS` `main` at `a172c308` (branch
-`integration/sm8850-upstream`): the S26 Ultra is the `galaxy-s26-ultra` row of OneiOS's host table (takeover
+`integration/sm8850-upstream`), and the OneiOS side is `akshaynexus/OneiOS` `main` at `edd62b73` (branch
+`integration/sm8850-upstream`; the reproducible December 4 commit, not the later `a172c308`): the S26 Ultra is the
+`galaxy-s26-ultra` row of OneiOS's host table (takeover
 allowed, `ONEIOS_BRIGHT_MAX=2300`, `ONEIOS_AUDIO_PROBE_PREFILL=1`), and the switch has no S26-specific code of its
 own. The qualification session stages `session-mode=takeover`, `display=drm` and `hz=60` in the image's
 `xnuhost.conf` (the DRM/KMS path; the display helper is skipped because xnuhost is DRM master), so the fork's
