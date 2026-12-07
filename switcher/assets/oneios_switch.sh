@@ -786,6 +786,47 @@ stock_baseline_ok() {
         END { for (i=1; i<=5; i++) if (n[i] != 1) exit 1 }
     ' "$CTL/base/clocks"
 }
+# A fixed boot headroom experiment after the stock-clock physical run
+# reached guest ready but crossed 90 C. This is not an adaptive governor.
+# Choose an advertised OPP, rounded down, never a guessed frequency.
+stock_supported_ceiling() { # <policy scaling_max_freq node> <positive bound kHz>
+    case "$1" in /sys/devices/system/cpu/cpufreq/policy[0-9]*/scaling_max_freq) ;; *) return 1 ;; esac
+    case "$2" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$2" -gt 0 ] || return 1
+    awk -v limit="$2" '
+        { for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+$/ && $i+0 > best && $i+0 <= limit) best=$i+0 }
+        END { if (best > 0) printf "%.0f\n", best; else exit 1 }
+    ' "$T${1%/scaling_max_freq}/scaling_available_frequencies" 2>/dev/null
+}
+stock_prepare_cpu_ceilings() { # called before the framework stop
+    sc_file="$CTL/base/stock-cpu-ceilings"
+    sc_count=0
+    : > "$sc_file.tmp" || return 1
+    while read -r sc_policy sc_old sc_new; do
+        case "$sc_policy" in /sys/devices/system/cpu/cpufreq/policy[0-9]*/scaling_max_freq) ;; *) continue ;; esac
+        case "$sc_old" in ''|*[!0-9]*) return 1 ;; esac
+        sc_opp=$(stock_supported_ceiling "$sc_policy" "$((sc_old / 100 * 80))") || return 1
+        sc_floor=$(cat "$T${sc_policy%/scaling_max_freq}/scaling_min_freq" 2>/dev/null) || return 1
+        case "$sc_floor" in ''|*[!0-9]*) return 1 ;; esac
+        # Do not override the One UI floor to make this experiment fit.
+        [ "$sc_opp" -ge "$sc_floor" ] || return 1
+        printf '%s %s\n' "$sc_policy" "$sc_opp" >> "$sc_file.tmp" || return 1
+        sc_count=$((sc_count + 1))
+    done < "$CTL/base/clocks"
+    [ "$sc_count" -ge 2 ] || return 1
+    mv -f "$sc_file.tmp" "$sc_file"
+}
+stock_cpu_ceiling() { # <policy>: the immutable, admitted boot ceiling
+    awk -v n="$1" '$1 == n && $2 ~ /^[0-9]+$/ && $2 > 0 { v=$2; count++ }
+        END { if (count == 1) print v; else exit 1 }' "$CTL/base/stock-cpu-ceilings" 2>/dev/null
+}
+# Readers must see starting or running, never the empty intermediate
+# contents produced by echo running > state.
+state_publish_running() {
+    printf '%s\n' running > "$CTL/state.running.$$" &&
+        mv -f "$CTL/state.running.$$" "$CTL/state"
+}
+
 stock_clamp_node() { # <node> <positive ceiling>; writes only if the live max is higher
     sc_node=$1 sc_limit=$2
     sc_live=$(cat "$T$sc_node" 2>/dev/null) || return 1
@@ -807,7 +848,9 @@ stock_clocks_apply() {
         case "$node" in
             /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit)
                 [ "$old" != -1 ] || continue ;;
-            /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
+            /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq)
+                old=$(stock_cpu_ceiling "$node") || return 1 ;;
+            /sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
             *) continue ;;
         esac
         stock_clamp_node "$node" "$old" || return 1
@@ -1205,7 +1248,7 @@ case "$MODE" in
         TOPS="" LOS=""
         for node in $NODES; do
             if stock_clock_mode; then
-                top=$(awk -v n="$node" '$1 == n { print $2; exit }' "$CTL/base/clocks")
+                top=$(stock_cpu_ceiling "$node") || { csay "missing admitted stock CPU ceiling for $node"; exit 1; }
             else
                 top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
             fi
@@ -1228,7 +1271,8 @@ case "$MODE" in
                 case "$st" in starting|running) ;; *) return 1 ;; esac
                 [ ! -e "$CTL/cpu-cap.off" ] || return 1
                 if stock_clock_mode; then
-                    if ! stock_clamp_node "$node" "$want" >> "$CTL/cpu-cap.log"; then
+                    if ! stock_want=$(stock_supported_ceiling "$node" "$want") ||
+                        ! stock_clamp_node "$node" "$stock_want" >> "$CTL/cpu-cap.log"; then
                         [ -e "$SESSION/return.request" ] || echo "thermal: stock CPU cap could not be verified ($node)" > "$SESSION/return.request"
                         return 1
                     fi
@@ -2283,13 +2327,14 @@ for bl in "$T"/sys/class/backlight/*/brightness; do
 done > "$B/backlight" 2>/dev/null
 clocks_save
 if [ "$P_MODEL:$P_DEVICE:$P_SOC:$SMODE" = SM-S948B:m3q:SM8850:takeover ] && [ "$SMAX" -gt 0 ]; then
-    if ! stock_baseline_ok || ! echo stock > "$CTL/base/clock-mode"; then
+    if ! stock_baseline_ok || ! stock_prepare_cpu_ceilings || ! echo stock > "$CTL/base/clock-mode"; then
         # No helper or framework stop has happened. Leave an inactive state.
         : > "$CTL/keys/session"
         echo failed > "$CTL/state"
-        refuse "SM8850 stock-clock qualification: incomplete baseline or cannot record clock mode"
+        refuse "SM8850 stock-clock qualification: incomplete baseline, no admissible boot OPP or cannot record clock mode"
     fi
-    echo "Clock mode: stock (bounded SM8850 qualification; One UI limits retained)"
+    echo "Clock mode: stock (SM8850 fixed CPU boot headroom 80%, One UI GPU limit retained)"
+    echo "Stock CPU boot ceilings: $(tr '\n' ';' < "$CTL/base/stock-cpu-ceilings")"
 fi
 # The USB gadget and adbd as One UI has them (control/base/usb), for the
 # session's USB watcher and the return.
@@ -2555,7 +2600,10 @@ echo "$XNS" > "$CTL/mntns.tmp" && mv -f "$CTL/mntns.tmp" "$CTL/mntns"
 echo "$XP" > "$CTL/xnuhost.pid.tmp" && mv -f "$CTL/xnuhost.pid.tmp" "$CTL/xnuhost.pid"
 # Never overwrite returning/returned if a return began while xnuhost was starting.
 return_asked && end_for_return "the session entered running"
-echo running > "$CTL/state"
+if ! state_publish_running; then
+    [ -e "$SESSION/return.request" ] || echo "switch: could not publish running state" > "$SESSION/return.request"
+    end_for_return "the session entered running"
+fi
 echo "xnuhost: pid $XP in mount namespace $XNS, log $SESSION/xnuhost.log"
 
 # The guest's screen: the runtime's display helper, when it carries one. It
