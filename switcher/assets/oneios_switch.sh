@@ -762,7 +762,65 @@ clocks_save() {
     [ ! -e "$k/thermal_pwrlevel" ] || pl="; KGSL thermal_pwrlevel $(cat "$k/thermal_pwrlevel" 2>/dev/null)"
     echo "Clocks of One UI: $(awk '{ printf "%s %s, ", $1, $2 }' "$out" | sed 's/, $//')$pl"
 }
+# Bounded SM8850 qualification uses the One UI ceilings, not hardware tops.
+# Keep the original baseline for return. Never relax an already tighter cap.
+stock_clock_mode() {
+    [ "$(cat "$CTL/base/clock-mode" 2>/dev/null)" = stock ]
+}
+stock_clock_target() { # <positive ceiling> <positive live limit or -1>
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -gt 0 ] || return 1
+    case "$2" in -1) printf '%s\n' "$1"; return 0 ;; ''|*[!0-9]*) return 1 ;; esac
+    [ "$2" -gt 0 ] || return 1
+    if [ "$1" -lt "$2" ]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi
+}
+stock_baseline_ok() {
+    # These are the maximum controls observed on SM-S948B/m3q. Refuse an
+    # incomplete baseline rather than silently falling back to hardware tops.
+    awk '
+        $1 == "/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" { if ($2 == "-1" || ($2 ~ /^[0-9]+$/ && $2 > 0)) n[1]++ }
+        $1 == "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" { if ($2 ~ /^[0-9]+$/ && $2 > 0) n[2]++ }
+        $1 == "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq" { if ($2 ~ /^[0-9]+$/ && $2 > 0) n[3]++ }
+        $1 == "/sys/kernel/gpu/gpu_max_clock" { if ($2 ~ /^[0-9]+$/ && $2 > 0) n[4]++ }
+        $1 == "/sys/class/kgsl/kgsl-3d0/max_gpuclk" { if ($2 ~ /^[0-9]+$/ && $2 > 0) n[5]++ }
+        END { for (i=1; i<=5; i++) if (n[i] != 1) exit 1 }
+    ' "$CTL/base/clocks"
+}
+stock_clamp_node() { # <node> <positive ceiling>; writes only if the live max is higher
+    sc_node=$1 sc_limit=$2
+    sc_live=$(cat "$T$sc_node" 2>/dev/null) || return 1
+    case "$sc_node:$sc_live" in */cpufreq_max_limit:-1) ;; *:-1) return 1 ;; esac
+    sc_want=$(stock_clock_target "$sc_limit" "$sc_live") || return 1
+    if [ "$sc_want" != "$sc_live" ]; then
+        printf '%s\n' "$sc_want" > "$T$sc_node" 2>/dev/null || return 1
+    fi
+    sc_got=$(cat "$T$sc_node" 2>/dev/null) || return 1
+    case "$sc_got" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$sc_got" -gt 0 ] && [ "$sc_got" -le "$sc_want" ] || return 1
+    echo "clocks: stock $sc_node baseline=$sc_limit live=$sc_live target=$sc_want readback=$sc_got"
+}
+stock_clocks_apply() {
+    stock_baseline_ok || return 1
+    # Return restores the baseline, including any reductions by --cpu-cap.
+    echo "$(date +%s)" > "$CTL/clocks.set" || return 1
+    while read -r node old new; do
+        case "$node" in
+            /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit)
+                [ "$old" != -1 ] || continue ;;
+            /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
+            *) continue ;;
+        esac
+        stock_clamp_node "$node" "$old" || return 1
+    done < "$CTL/base/clocks"
+}
+clock_readback() { # <label>: read only, include the saved floor and ceiling
+    while read -r node old new; do
+        echo "clocks: $1 $node baseline=$old live=$(cat "$T$node" 2>/dev/null)"
+    done < "$CTL/base/clocks"
+}
+
 clocks_tops() {
+    if stock_clock_mode; then stock_clocks_apply; return $?; fi
     # The mark first: from here the return writes One UI's values back.
     echo "$(date +%s)" > "$CTL/clocks.set"
     while read -r node old new; do
@@ -1146,7 +1204,11 @@ case "$MODE" in
         [ -n "$NODES" ] || { csay "no CPU policy in $CTL/base/clocks: nothing to cap"; exit 0; }
         TOPS="" LOS=""
         for node in $NODES; do
-            top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+            if stock_clock_mode; then
+                top=$(awk -v n="$node" '$1 == n { print $2; exit }' "$CTL/base/clocks")
+            else
+                top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+            fi
             lo=$(cat "$T${node%/scaling_max_freq}/cpuinfo_min_freq" 2>/dev/null)
             case "$lo" in ''|*[!0-9]*) lo=0 ;; esac
             TOPS="$TOPS $top" LOS="$LOS $lo"
@@ -1165,7 +1227,14 @@ case "$MODE" in
                 read -r st < "$CTL/state" 2>/dev/null || st=""
                 case "$st" in starting|running) ;; *) return 1 ;; esac
                 [ ! -e "$CTL/cpu-cap.off" ] || return 1
-                if echo "$want" 2>/dev/null > "$T$node"; then
+                if stock_clock_mode; then
+                    if ! stock_clamp_node "$node" "$want" >> "$CTL/cpu-cap.log"; then
+                        [ -e "$SESSION/return.request" ] || echo "thermal: stock CPU cap could not be verified ($node)" > "$SESSION/return.request"
+                        return 1
+                    fi
+                    read -r got < "$T$node" 2>/dev/null || got="?"
+                    out="$out $(pol_name "$node")=$got"
+                elif echo "$want" 2>/dev/null > "$T$node"; then
                     read -r got < "$T$node" 2>/dev/null || got="?"
                     out="$out $(pol_name "$node")=$got"
                 else
@@ -1178,7 +1247,9 @@ case "$MODE" in
         }
         LEVEL=0 CASE=0 CELL=0 low=0 bad="" asked=0 t=0
         echo 0 > "$CTL/cpu-cap.level"
-        csay "watching every $CAP_EVERY s: case $CASE_F, cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; level 0: the hardware's top (clocks_tops)"
+        cap_mode=hardware
+        stock_clock_mode && cap_mode=stock
+        csay "watching every $CAP_EVERY s: case $CASE_F, cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), ceilings$TOPS; level 0: $cap_mode (clocks_tops)"
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
@@ -2211,6 +2282,15 @@ for bl in "$T"/sys/class/backlight/*/brightness; do
     [ -f "$bl" ] && echo "${bl#"$T"} $(cat "$bl" 2>/dev/null)"
 done > "$B/backlight" 2>/dev/null
 clocks_save
+if [ "$P_MODEL:$P_DEVICE:$P_SOC:$SMODE" = SM-S948B:m3q:SM8850:takeover ] && [ "$SMAX" -gt 0 ]; then
+    if ! stock_baseline_ok || ! echo stock > "$CTL/base/clock-mode"; then
+        # No helper or framework stop has happened. Leave an inactive state.
+        : > "$CTL/keys/session"
+        echo failed > "$CTL/state"
+        refuse "SM8850 stock-clock qualification: incomplete baseline or cannot record clock mode"
+    fi
+    echo "Clock mode: stock (bounded SM8850 qualification; One UI limits retained)"
+fi
 # The USB gadget and adbd as One UI has them (control/base/usb), for the
 # session's USB watcher and the return.
 usb_save
@@ -2369,10 +2449,28 @@ n=0
 while [ $n -lt 50 ] && pidof system_server >/dev/null 2>&1; do sleep 0.2; n=$((n + 1)); done
 kill -9 $(pidof system_server) 2>/dev/null
 kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
-rmdir "$CTL/stop.lock" 2>/dev/null
+# For stock qualification retain the stop lock through the bounded clock
+# handling, so recovery cannot restore clocks while this writer is active.
+if ! stock_clock_mode; then rmdir "$CTL/stop.lock" 2>/dev/null; fi
 # system_server is gone, so nothing of One UI writes the clock caps any more.
 thermal_sample clocks-before
-clocks_tops
+if stock_clock_mode; then
+    clock_readback clocks-before
+    if return_asked; then
+        rmdir "$CTL/stop.lock" 2>/dev/null
+        end_for_return "stock clock handling"
+    fi
+    if ! clocks_tops; then
+        [ -e "$SESSION/return.request" ] || echo "thermal: stock clock ceilings could not be verified" > "$SESSION/return.request"
+        rmdir "$CTL/stop.lock" 2>/dev/null
+        end_for_return "stock clock handling"
+    fi
+    clock_readback clocks-after
+    rmdir "$CTL/stop.lock" 2>/dev/null
+    return_asked && end_for_return "stock clock handling completed"
+else
+    clocks_tops
+fi
 thermal_sample clocks-after
 # The Android takeover's CPU cap: from the hardware's top just written, lower only when the cell is hot (50 C up).
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
@@ -2388,9 +2486,17 @@ if [ "$SMODE" = takeover ]; then
     # stopped and every return starts them again; before xnuhost, so that ram=auto gives the guest what they held.
     takeover_stops
     # Its memory steps (takeover_memory): the caches dropped, zram compacted, vm.swappiness if the image asks for it.
+    if stock_clock_mode; then
+        return_asked && end_for_return "memory reclaim"
+        clock_readback reclaim-before
+    fi
     thermal_sample reclaim-before
     takeover_memory
     thermal_sample reclaim-after
+    if stock_clock_mode; then
+        clock_readback reclaim-after
+        return_asked && end_for_return "memory reclaim completed"
+    fi
 fi
 "$BB" setsid /system/bin/sh "$SELF" --stop-loop "$X" </dev/null >/dev/null 2>&1 &
 echo $! > "$CTL/stop-loop.pid"

@@ -741,7 +741,7 @@ if [ -e "$CTL/clocks.set" ]; then
         case "${old#-}" in ''|*[!0-9]*) continue ;; esac
         was=$(cat "$T$node" 2>/dev/null)
         if echo "$old" > "$T$node" 2>/dev/null; then say "clocks: $node $was -> $old (One UI's)"
-        elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
+        elif [ "$TAKEOVER" = 1 ] && { [ "$CAP_LEVEL" != 0 ] || [ "$(cat "$BASE/clock-mode" 2>/dev/null)" = stock ]; }; then
             say "clocks: $node could not be written back to $old (it reads $was; the Android takeover's CPU cap was at level $CAP_LEVEL)"
             echo "$node" >> "$CTL/clocks.unwritten"
         else say "clocks: $node could not be written back to $old (logged only)"; fi
