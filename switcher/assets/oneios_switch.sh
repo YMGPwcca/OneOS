@@ -169,6 +169,69 @@ deadline_receipt() { # <control dir> <reason>
     } > "$dd/deadline.receipt.tmp" 2>/dev/null && mv -f "$dd/deadline.receipt.tmp" "$dd/deadline.receipt" 2>/dev/null
     return 0
 }
+
+# A read-only thermal sample for admission and phase diagnostics. It uses the same sensor groups as the guard:
+# CPU/CPU-subrail, GPU, DDR junction and the three auxiliary sensors. It records the hottest zone's type, index,
+# raw value, inode identity and monotonic uptime, so a classification error is visible instead of guessed.
+thermal_scan() { # <label>: sets TC_LINE and TC_* (no writes)
+    label=$1
+    now=$(mono_now 2>/dev/null) || return 1
+    cpu=0 gpu=0 ddr=0; cpu_n=0; gpu_n=0; ddr_n=0
+    cpu_z='' cpu_t='' cpu_i=''; gpu_z='' gpu_t='' gpu_i=''; ddr_z='' ddr_t='' ddr_i=''
+    for z in "$T"/sys/class/thermal/thermal_zone[0-9]*; do
+        [ -d "$z" ] || continue
+        typ=$(cat "$z/type" 2>/dev/null) || continue
+        case "$typ" in cpu-hw-trip-*|xo-therm) continue ;; esac
+        case "$typ" in
+            cpu-*|cpuss-*) grp=cpu ;;
+            gpuss-*) grp=gpu ;;
+            ddr) grp=ddr ;;
+            *) continue ;;
+        esac
+        raw=$(cat "$z/temp" 2>/dev/null) || continue
+        case "$raw" in ''|*[!0-9]*) continue ;; esac
+        [ "$raw" -ge 1 ] && [ "$raw" -le 200000 ] || continue
+        idx=${z##*thermal_zone}
+        ident=$(stat -c '%d:%i' "$z" 2>/dev/null)
+        case "$grp" in
+            cpu) cpu_n=$((cpu_n+1)); if [ "$raw" -gt "$cpu" ]; then cpu=$raw cpu_z=$idx cpu_t=$typ cpu_i=$ident; fi ;;
+            gpu) gpu_n=$((gpu_n+1)); if [ "$raw" -gt "$gpu" ]; then gpu=$raw gpu_z=$idx gpu_t=$typ gpu_i=$ident; fi ;;
+            ddr) ddr_n=$((ddr_n+1)); if [ "$raw" -gt "$ddr" ]; then ddr=$raw ddr_z=$idx ddr_t=$typ ddr_i=$ident; fi ;;
+        esac
+    done
+    bat=$(cat "$T/sys/class/power_supply/battery/temp" 2>/dev/null)
+    lrp=$(cat "$T/sys/class/power_supply/battery/lrp" 2>/dev/null)
+    ap=$(cat "$T/sys/class/sec/sec-ap-thermistor/temperature" 2>/dev/null)
+    for v in "$bat" "$lrp" "$ap"; do case "$v" in ''|*[!0-9]*) return 1 ;; esac; done
+    [ "$cpu_n" -gt 0 ] && [ "$gpu_n" -gt 0 ] && [ "$ddr_n" -gt 0 ] || return 1
+    bat_i=$(stat -c '%d:%i' "$T/sys/class/power_supply/battery/temp" 2>/dev/null)
+    lrp_i=$(stat -c '%d:%i' "$T/sys/class/power_supply/battery/lrp" 2>/dev/null)
+    ap_i=$(stat -c '%d:%i' "$T/sys/class/sec/sec-ap-thermistor/temperature" 2>/dev/null)
+    TC_CPU=$cpu TC_GPU=$gpu TC_DDR=$ddr TC_BAT=$bat TC_LRP=$lrp TC_AP=$ap TC_NOW=$now
+    TC_LINE="thermal $label uptime=$now cpu zone=$cpu_z type=${cpu_t:-?} raw=$cpu id=${cpu_i:-?} gpu zone=$gpu_z type=${gpu_t:-?} raw=$gpu id=${gpu_i:-?} ddr zone=$ddr_z type=${ddr_t:-?} raw=$ddr id=${ddr_i:-?} bat=$bat id=${bat_i:-?} lrp=$lrp id=${lrp_i:-?} ap=$ap id=${ap_i:-?}"
+    return 0
+}
+
+# Refuse a hot start while One UI is still whole. The emergency envelope is the guard's, unchanged: 90/95/95 C
+# junction and 48/50/70 C battery/LRP/AP. This is admission only; it never raises a limit or writes a clock.
+thermal_admit() {
+    thermal_scan admission || refuse "thermal admission: the verified sensor set is unreadable or incomplete"
+    printf '%s\n' "$TC_LINE"
+    crossed=
+    [ "$TC_CPU" -lt 90000 ] || crossed="${crossed}cpu,"
+    [ "$TC_GPU" -lt 95000 ] || crossed="${crossed}gpu,"
+    [ "$TC_DDR" -lt 95000 ] || crossed="${crossed}ddr,"
+    [ "$TC_BAT" -lt 480 ] || crossed="${crossed}bat,"
+    [ "$TC_LRP" -lt 500 ] || crossed="${crossed}lrp,"
+    [ "$TC_AP" -lt 700 ] || crossed="${crossed}board_ap,"
+    [ -z "$crossed" ] || refuse "thermal admission: ${crossed%,} at or above the emergency envelope; One UI stays in place ($TC_LINE)"
+}
+
+thermal_sample() { # <label>: append one diagnostics sample during the transition
+    thermal_scan "$1" || { echo "thermal $1: sensor set unreadable" >> "$CTL/thermal.samples"; return 1; }
+    printf '%s\n' "$TC_LINE" >> "$CTL/thermal.samples"
+}
+
 # The thermal guard publishes one line each second. It is bound to the guard process (pid and starttime), the boot,
 # and the session token; the watcher treats a missing, stale, foreign or non-OK line as a safety fault.
 thermal_birth() { # <pid>
@@ -1696,6 +1759,7 @@ case "$MODE" in
                 echo "uptime=$(mono_now 2>/dev/null || echo unknown)"
                 echo "reason=$why"
                 echo "detail=$det"
+                echo "diagnostic=$CTL/thermal.guard.max"
             } > "$CTL/thermal.fault.tmp" 2>/dev/null && mv -f "$CTL/thermal.fault.tmp" "$CTL/thermal.fault" 2>/dev/null
             printf 'thermal: %s %s\n' "$why" "$det" > "$SESSION/return.request" 2>/dev/null
             echo "THERMAL_FAULT=$why $det"
@@ -1734,6 +1798,7 @@ case "$MODE" in
             case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned) exit 0 ;; esac
             [ "$(boot_id)" = "$tboot" ] || tg_fault boot_changed "guard boot $tboot"
             cpu=0 gpu=0 ddr=0; cpu_n=0; gpu_n=0; ddr_n=0; bad=0
+            cpu_z='' cpu_t='' cpu_i=''; gpu_z='' gpu_t='' gpu_i=''; ddr_z='' ddr_t='' ddr_i=''
             tg_sensors > "$MAN.cur" 2>/dev/null
             cmp -s "$MAN" "$MAN.cur" || bad=1
             rm -f "$MAN.cur"
@@ -1750,10 +1815,11 @@ case "$MODE" in
                 esac
                 raw=$(tg_read "$z/temp") || { bad=1; continue; }
                 [ "$raw" -ge 1 ] && [ "$raw" -le 200000 ] || { bad=1; continue; }
+                idx=${z##*thermal_zone}; ident=$(stat -c '%d:%i' "$z" 2>/dev/null)
                 case "$grp" in
-                    cpu) cpu_n=$((cpu_n+1)); [ "$raw" -le "$cpu" ] || cpu=$raw ;;
-                    gpu) gpu_n=$((gpu_n+1)); [ "$raw" -le "$gpu" ] || gpu=$raw ;;
-                    ddr) ddr_n=$((ddr_n+1)); [ "$raw" -le "$ddr" ] || ddr=$raw ;;
+                    cpu) cpu_n=$((cpu_n+1)); if [ "$raw" -gt "$cpu" ]; then cpu=$raw cpu_z=$idx cpu_t=$typ cpu_i=$ident; fi ;;
+                    gpu) gpu_n=$((gpu_n+1)); if [ "$raw" -gt "$gpu" ]; then gpu=$raw gpu_z=$idx gpu_t=$typ gpu_i=$ident; fi ;;
+                    ddr) ddr_n=$((ddr_n+1)); if [ "$raw" -gt "$ddr" ]; then ddr=$raw ddr_z=$idx ddr_t=$typ ddr_i=$ident; fi ;;
                 esac
             done
             bat=$(tg_read "$T/sys/class/power_supply/battery/temp") || bad=1
@@ -1769,6 +1835,18 @@ case "$MODE" in
                 sleep 1
                 continue
             fi
+            now=$(mono_now 2>/dev/null || echo unknown)
+            bat_i=$(stat -c '%d:%i' "$T/sys/class/power_supply/battery/temp" 2>/dev/null)
+            lrp_i=$(stat -c '%d:%i' "$T/sys/class/power_supply/battery/lrp" 2>/dev/null)
+            ap_i=$(stat -c '%d:%i' "$T/sys/class/sec/sec-ap-thermistor/temperature" 2>/dev/null)
+            {
+                echo "v1 boot=$tboot token=$tok sample=$sample uptime=$now"
+                echo "cpu zone=${cpu_z:-?} type=${cpu_t:-?} raw=$cpu identity=${cpu_i:-?}"
+                echo "gpu zone=${gpu_z:-?} type=${gpu_t:-?} raw=$gpu identity=${gpu_i:-?}"
+                echo "ddr zone=${ddr_z:-?} type=${ddr_t:-?} raw=$ddr identity=${ddr_i:-?}"
+                echo "bat raw=$bat identity=${bat_i:-?} lrp raw=$lrp identity=${lrp_i:-?} ap raw=$ap identity=${ap_i:-?}"
+            } > "$CTL/thermal.guard.max.tmp" 2>/dev/null && chmod 600 "$CTL/thermal.guard.max.tmp" 2>/dev/null &&
+                mv -f "$CTL/thermal.guard.max.tmp" "$CTL/thermal.guard.max" 2>/dev/null
             thermal_beat OK "$sample" "$cpu" "$gpu" "$ddr" "$bat" "$lrp" "$ap" 2>/dev/null ||
                 tg_fault heartbeat "cannot publish the guard heartbeat"
             if [ "$say_once" = 1 ]; then
@@ -1806,11 +1884,29 @@ case "$MODE" in
         [ "$DMAX" -le 86400 ] || DMAX=0
         awake() { echo oneios_session 2>/dev/null > "$T/sys/power/wake_lock"; }
         SCREEN=""
+        return_reason() {
+            if [ -f "$CTL/thermal.fault" ]; then
+                r=$(conf "$CTL/thermal.fault" reason)
+                [ -n "$r" ] || r=emergency
+                echo "thermal-$r"
+                return
+            fi
+            if [ -e "$SESSION/return.request" ]; then
+                case "$(head -c 80 "$SESSION/return.request" 2>/dev/null)" in
+                    thermal:*) echo thermal-request ;;
+                    deadline:*) echo deadline-request ;;
+                    *) echo operator-return ;;
+                esac
+                return
+            fi
+            echo operator-return
+        }
         go() {
             echo "$(date '+%F %T') watcher: $*; returning to One UI"
             # Every normal operator return has the same complete, session-bound receipt as a deadline/thermal return.
-            if [ ! -f "$CTL/deadline.receipt" ] && [ -f "$CTL/deadline" ]; then
-                deadline_receipt "$CTL" operator-return
+            why=$(return_reason)
+            if [ -f "$CTL/deadline" ] && { [ ! -f "$CTL/deadline.receipt" ] || [ "${why#thermal}" != "$why" ]; }; then
+                deadline_receipt "$CTL" "$why"
             fi
             # The boot screen, while it is still up, says so (and why, in
             # $SCREEN) until the return ends it.
@@ -2069,6 +2165,7 @@ case "$SMAX" in ''|*[!0-9]*) refuse "session.max is not a number" ;; esac
 [ "$SMAX" -le 86400 ] || refuse "session.max is over 86400 s"
 [ "$(getenforce 2>/dev/null)" = Enforcing ] || refuse "SELinux is not Enforcing"
 
+if [ -z "$T" ]; then thermal_admit; fi
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null), deadline ${SMAX}s)"
 if [ "$MODE" = --check ]; then
     echo "PREFLIGHT OK"
@@ -2185,7 +2282,20 @@ if [ "$SMAX" -gt 0 ]; then
     }
     mono_now > "$CTL/thermal.started" 2>/dev/null || true
     chmod 600 "$CTL/thermal.started" 2>/dev/null || true
-    echo "Thermal guard armed: pid $(cat "$CTL/thermal.pid"), emergency limits 90/95/95 C junction, 48/50/70 C battery/LRP/AP"
+    n=0; trc=67
+    while [ $n -lt 50 ]; do
+        trc=0; thermal_check "$CTL" || trc=$?
+        [ "$trc" = 0 ] && break
+        [ "$trc" = 67 ] || break
+        sleep 0.2; n=$((n + 1))
+    done
+    if [ "$trc" != 0 ]; then
+        echo "!!! The independent thermal guard has no fresh, valid, session-bound heartbeat ($trc): One UI was not stopped"
+        echo failed > "$CTL/state"
+        $SH "$STAGE/oneios_return.sh" thermal-guard-no-heartbeat
+        exit 4
+    fi
+    echo "Thermal guard armed: pid $(cat "$CTL/thermal.pid"), fresh heartbeat $(cat "$CTL/thermal.guard.heartbeat" 2>/dev/null | cut -c1-120), emergency limits 90/95/95 C junction, 48/50/70 C battery/LRP/AP"
 fi
 echo "Return to One UI: use the OneOS app or ADB return; do NOT use the Volume Up + Volume Down chord while USB is connected."
 echo "Hardware fallback: hold Power + Volume Down until the phone restarts (about 7 s). It restarts into One UI."
@@ -2261,7 +2371,9 @@ kill -9 $(pidof system_server) 2>/dev/null
 kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
 rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
+thermal_sample clocks-before
 clocks_tops
+thermal_sample clocks-after
 # The Android takeover's CPU cap: from the hardware's top just written, lower only when the cell is hot (50 C up).
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
@@ -2276,7 +2388,9 @@ if [ "$SMODE" = takeover ]; then
     # stopped and every return starts them again; before xnuhost, so that ram=auto gives the guest what they held.
     takeover_stops
     # Its memory steps (takeover_memory): the caches dropped, zram compacted, vm.swappiness if the image asks for it.
+    thermal_sample reclaim-before
     takeover_memory
+    thermal_sample reclaim-after
 fi
 "$BB" setsid /system/bin/sh "$SELF" --stop-loop "$X" </dev/null >/dev/null 2>&1 &
 echo $! > "$CTL/stop-loop.pid"
