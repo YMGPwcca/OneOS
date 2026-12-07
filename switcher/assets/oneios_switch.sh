@@ -1847,8 +1847,6 @@ case "$MODE" in
                 echo "bat raw=$bat identity=${bat_i:-?} lrp raw=$lrp identity=${lrp_i:-?} ap raw=$ap identity=${ap_i:-?}"
             } > "$CTL/thermal.guard.max.tmp" 2>/dev/null && chmod 600 "$CTL/thermal.guard.max.tmp" 2>/dev/null &&
                 mv -f "$CTL/thermal.guard.max.tmp" "$CTL/thermal.guard.max" 2>/dev/null
-            thermal_beat OK "$sample" "$cpu" "$gpu" "$ddr" "$bat" "$lrp" "$ap" 2>/dev/null ||
-                tg_fault heartbeat "cannot publish the guard heartbeat"
             if [ "$say_once" = 1 ]; then
                 echo "guard: boot $tboot token $tok cpu_mC=$cpu gpu_mC=$gpu ddr_mC=$ddr bat_dC=$bat lrp_dC=$lrp ap_dC=$ap (emergency 90000/95000/95000/480/500/700)"
                 say_once=0
@@ -1861,6 +1859,8 @@ case "$MODE" in
             [ "$lrp" -lt 500 ] || crossed="${crossed}lrp,"
             [ "$ap" -lt 700 ] || crossed="${crossed}board_ap,"
             [ -z "$crossed" ] || tg_fault emergency "crossed=${crossed%,} cpu_mC=$cpu gpu_mC=$gpu ddr_mC=$ddr bat_dC=$bat lrp_dC=$lrp ap_dC=$ap"
+            thermal_beat OK "$sample" "$cpu" "$gpu" "$ddr" "$bat" "$lrp" "$ap" 2>/dev/null ||
+                tg_fault heartbeat "cannot publish the guard heartbeat"
             miss=0
             sleep 1
         done ;;
