@@ -324,8 +324,18 @@ reader_start() {
     out_of_the_way
 }
 reader_end() {
-    [ "$OWN_GROUP" = 1 ] && kill -9 -- "-$$" 2>/dev/null
+    [ "$OWN_GROUP" = 1 ] && kill -9 -- "-$" 2>/dev/null
     exit 0
+}
+# The qualification bundle supplies the independent, read-only native event
+# reader. It handles disconnected evdev descriptors without getevent's spin.
+# Older app packages still use the original reader; keys-poll is unchanged.
+key_event_stream() {
+    if [ -x "$STAGE/bin/oneios-keyevent" ] && root_only "$STAGE/bin/oneios-keyevent"; then
+        "$STAGE/bin/oneios-keyevent" "$1" 2>> "$STAGE/return.log"
+    else
+        getevent -lq "$1" 2>/dev/null
+    fi
 }
 # The display helper (OneiOS's runtime/display, bin/oneios-display): a One
 # UI-side process that shows the guest's frames (session/display.sock) on a
@@ -1796,7 +1806,7 @@ case "$MODE" in
         kd=$2 tok=$3
         KS="$CTL/keys"
         reader_start
-        getevent -lq "$kd" 2>/dev/null | while read -r typ code val rest; do
+        key_event_stream "$kd" | while read -r typ code val rest; do
             [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || reader_end
             case "$code" in KEY_VOLUMEUP) k=up ;; KEY_VOLUMEDOWN) k=down ;; *) continue ;; esac
             # DOWN and UP only (getevent -l's names, or the bare values). The
@@ -2254,6 +2264,16 @@ KEYS=$(getevent -pl 2>/dev/null)
 case "$KEYS" in *KEY_VOLUMEUP*) ;; *) refuse "no Volume Up key found (getevent)" ;; esac
 case "$KEYS" in *KEY_VOLUMEDOWN*) ;; *) refuse "no Volume Down key found (getevent)" ;; esac
 KDEVS=$(printf '%s\n' "$KEYS" | awk '/^add device/ { dev = $NF } /KEY_VOLUME(UP|DOWN)/ { print dev }' | sort -u)
+# If staged, require the hardened reader to open every discovered key device
+# before any stop. A device disappearing later is retried, not busy-polled.
+if [ -e "$STAGE/bin/oneios-keyevent" ]; then
+    [ -x "$STAGE/bin/oneios-keyevent" ] && root_only "$STAGE/bin/oneios-keyevent" ||
+        refuse "the staged oneios-keyevent is not a root-owned executable"
+    for kd in $KDEVS; do
+        "$STAGE/bin/oneios-keyevent" --probe "$kd" ||
+            refuse "oneios-keyevent cannot open $kd"
+    done
+fi
 BAT=/sys/class/power_supply/battery
 CAP=$(cat $BAT/capacity 2>/dev/null)
 BST=$(cat $BAT/status 2>/dev/null)
