@@ -333,6 +333,9 @@ reader_end() {
 key_event_stream() {
     if [ -x "$STAGE/bin/oneios-keyevent" ] && root_only "$STAGE/bin/oneios-keyevent"; then
         "$STAGE/bin/oneios-keyevent" "$1" 2>> "$STAGE/return.log"
+    elif [ "${ONEIOS_KEYEVENT_REQUIRED:-0}" = 1 ] || [ -e "$STAGE/bin/oneios-keyevent" ] || [ -L "$STAGE/bin/oneios-keyevent" ]; then
+        echo "keyevent: admitted reader missing or invalid" >> "$STAGE/return.log"
+        return 1
     else
         getevent -lq "$1" 2>/dev/null
     fi
@@ -2266,7 +2269,7 @@ case "$KEYS" in *KEY_VOLUMEDOWN*) ;; *) refuse "no Volume Down key found (geteve
 KDEVS=$(printf '%s\n' "$KEYS" | awk '/^add device/ { dev = $NF } /KEY_VOLUME(UP|DOWN)/ { print dev }' | sort -u)
 # If staged, require the hardened reader to open every discovered key device
 # before any stop. A device disappearing later is retried, not busy-polled.
-if [ -e "$STAGE/bin/oneios-keyevent" ]; then
+if [ -e "$STAGE/bin/oneios-keyevent" ] || [ -L "$STAGE/bin/oneios-keyevent" ]; then
     [ -x "$STAGE/bin/oneios-keyevent" ] && root_only "$STAGE/bin/oneios-keyevent" ||
         refuse "the staged oneios-keyevent is not a root-owned executable"
     for kd in $KDEVS; do
@@ -2298,6 +2301,15 @@ SMAX="${ONEIOS_SESSION_MAX:-0}"
 [ -f "$STAGE/config/session.max" ] && SMAX=$(cat "$STAGE/config/session.max" 2>/dev/null)
 case "$SMAX" in ''|*[!0-9]*) refuse "session.max is not a number" ;; esac
 [ "$SMAX" -le 86400 ] || refuse "session.max is over 86400 s"
+# The qualification transaction stages the new helper before the actual
+# switch. A bounded SM8850 takeover must not fall back to spinning getevent.
+# A read-only --check can still inspect an older stage before installation.
+if [ "$MODE" = session ] && [ "$P_MODEL:$P_DEVICE:$P_SOC:$SMODE" = SM-S948B:m3q:SM8850:takeover ] && [ "$SMAX" -gt 0 ]; then
+    [ -x "$STAGE/bin/oneios-keyevent" ] && root_only "$STAGE/bin/oneios-keyevent" ||
+        refuse "SM8850 bounded takeover requires the admitted oneios-keyevent"
+    ONEIOS_KEYEVENT_REQUIRED=1
+    export ONEIOS_KEYEVENT_REQUIRED
+fi
 [ "$(getenforce 2>/dev/null)" = Enforcing ] || refuse "SELinux is not Enforcing"
 
 if [ -z "$T" ]; then thermal_admit; fi
